@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.env
+.python-version
+
+# Test / type / lint
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Experiment artifacts
+results/
+.cache/
+data/
+*.pt
+*.pth
+!src/llmshrink/assets/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

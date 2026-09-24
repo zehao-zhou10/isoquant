@@ -1,0 +1,76 @@
+# Pipeline compression for Qwen 3.8 27B: curated techniques linked into single transforms.
+#
+# The unit of comparison is now a *pipeline* (an ordered chain applied in succession),
+# not an isolated technique. Each entry below is one candidate; the runner applies it
+# front to back on the same model and scores the end result.
+#
+#   - `hybrid_q4`            the old-style isolated technique (quantize only)
+#   - `denoise_hybrid_q4`    drop the low-energy singular tail, THEN int4+incoherence
+#   - `denoise_agentic`      drop the tail, THEN let the served Qwen plan the bits
+#   - `denoise_overfit_hybrid` cut only tails that fire on the train-proxy but not the
+#                              held-out batch (overfit detail), on the FFN, then int4
+#
+# Denoising (`lowrank_denoise`) is in-place and non-terminal, so it runs before the
+# quantizing step by construction; the pipeline rejects a weight-editing step placed
+# after a quantizer. It reports per-tensor reliability (spectral gap, energy kept).
+#
+# This is the in-process (CausalLM) path: it loads the HF checkpoint to profile and
+# transform the weights, so it needs the checkpoint + RAM to hold a copy.
+name: qwen38-pipeline
+seed: 42
+device: cpu
+output_dir: results
+
+task:
+  name: causal_lm
+  model_name: Qwen/Qwen3.8-27B
+  max_eval_batches: 8
+  eval_samples: 128
+
+techniques:
+  # Baseline: the isolated technique, for reference.
+  - name: hybrid_q4
+    incoherence: hadamard
+    hadamard_block: 128
+    protect_output_gate: true
+
+  # Pipeline 1: denoise (keep 99.9% of spectral energy) then deterministic int4.
+  - name: pipeline
+    label: denoise_hybrid_q4
+    steps:
+      - name: lowrank_denoise
+        energy: 0.999
+      - name: hybrid_q4
+        incoherence: hadamard
+        hadamard_block: 128
+        protect_output_gate: true
+
+  # Pipeline 2: denoise then agentic mixed precision (needs llama-server running).
+  - name: pipeline
+    label: denoise_agentic
+    steps:
+      - name: lowrank_denoise
+        energy: 0.999
+      - name: agentic_mixed_precision
+        agent_base_url: http://127.0.0.1:8080
+        agent_model: "Qwen 3.8 27B"
+        int8_budget_frac: 0.15
+        incoherence: hadamard
+        protect_output_gate: true
+
+  # Pipeline 3: overfit-centered denoise. Cuts a tail only when it fires on the
+  # train-proxy batch but not the held-out batch (rel_tail_train/rel_tail_hold >= 1.5),
+  # capped by a held-out safety floor, scoped to the FFN where overfit detail pools.
+  - name: pipeline
+    label: denoise_overfit_hybrid
+    steps:
+      - name: lowrank_denoise
+        energy: 0.99
+        scope: down_proj
+        exclude: [q_proj, k_proj, v_proj, o_proj, lm_head]
+        overfit_ratio_min: 1.5
+        max_heldout_rel_change: 0.10
+      - name: hybrid_q4
+        incoherence: hadamard
+        hadamard_block: 128
+        protect_output_gate: true

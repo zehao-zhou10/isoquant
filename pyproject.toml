@@ -1,0 +1,51 @@
+[project]
+name = "isoquant"
+version = "0.2.0"
+description = "Research LLM transformations (compression and/or editing) that raise intelligence density."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Isoquant" }]
+keywords = ["llm", "compression", "quantization", "editing", "pruning", "perplexity", "benchmark"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.24.0",
+    "pyyaml>=6.0.1",
+    "transformers>=4.40.0",
+    "datasets>=2.18.0",
+    "accelerate>=0.27.0",
+]
+
+[project.optional-dependencies]
+bnb = ["bitsandbytes>=0.43.0"]
+ao = ["torchao>=0.7.0"]
+dev = ["pytest>=8.0.0"]
+all = ["isoquant[bnb,ao,dev]"]
+
+[project.scripts]
+isoquant = "isoquant.cli:main"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["src"]
+markers = [
+    "integration: hits a live llama-server (set ISOQUANT_INTEGRATION=1)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
