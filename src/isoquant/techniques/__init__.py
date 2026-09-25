@@ -1,5 +1,4 @@
 from isoquant.techniques import (  # noqa: F401
-    agentic_mixed_precision,
     bitsandbytes_4bit,
     block_hadamard,
     channel_scales,

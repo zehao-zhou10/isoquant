@@ -1,8 +1,9 @@
-"""Agentic compression: a served LLM plans mixed precision from a weight profile.
+"""Deterministic compression substrate: weight profiling + a validated rewrite menu.
 
-The served model (e.g. ``Qwen 3.8 27B`` on llama-server) is the *decision* agent. It
-reasons over cheap per-role weight measurements (outliers, kurtosis, dynamic range) and
-emits a validated, budget-clamped mixed-precision policy that a ``Technique`` then applies.
+The profiler turns each linear layer into cheap, interpretable measurements
+(outliers, kurtosis, dynamic range, and the weight spectrum), and the menu exposes a
+fixed set of deterministic tensor rewrites (keep, low-rank, prune, quantize) with
+validated parameter schemas. Everything here is reproducible math — no LLM involved.
 """
 
 from isoquant.agent.menu import (
@@ -14,13 +15,6 @@ from isoquant.agent.menu import (
     validate_recipe,
     weight_bytes,
 )
-from isoquant.agent.planner import (
-    AgenticPlanner,
-    CompressionPlan,
-    TensorDecision,
-    plan_stats,
-    resolve_plan,
-)
 from isoquant.agent.profile import (
     RoleProfile,
     TensorProfile,
@@ -29,20 +23,14 @@ from isoquant.agent.profile import (
     profile_model,
     tensor_spectrum,
 )
-from isoquant.agent.protocol import parse_actions, render_protocol
 
 __all__ = [
-    "AgenticPlanner",
-    "CompressionPlan",
-    "TensorDecision",
     "RoleProfile",
     "TensorProfile",
     "aggregate_roles",
     "profile_model",
     "tensor_spectrum",
     "per_tensor_profile",
-    "plan_stats",
-    "resolve_plan",
     "MENU",
     "ParamSpec",
     "ToolSpec",
@@ -50,6 +38,4 @@ __all__ = [
     "menu_schema",
     "validate_recipe",
     "weight_bytes",
-    "parse_actions",
-    "render_protocol",
 ]

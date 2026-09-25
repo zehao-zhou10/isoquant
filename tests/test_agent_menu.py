@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import json
-
 import pytest
 import torch
 import torch.nn as nn
 
 from isoquant.agent.menu import MENU, apply_recipe, validate_recipe, weight_bytes
 from isoquant.agent.profile import per_tensor_profile, tensor_spectrum
-from isoquant.agent.protocol import parse_actions, render_protocol
 from isoquant.qwen38 import classify_tensor
 from isoquant.techniques.quant_grid import IntLinear
 from isoquant.techniques.quantize_lowrank import LowRankLinear
@@ -126,24 +123,3 @@ def test_per_tensor_profile_covers_stats_and_spectrum():
         assert key in profile
     assert profile["role"] == classify_tensor("down_proj")
     assert set(profile["spectrum"]) == {"energy", "spectral_gap", "condition_number", "effective_rank"}
-
-
-def test_render_protocol_is_compact_valid_json():
-    measurement = per_tensor_profile(nn.Linear(16, 8, bias=False), "down_proj")
-    payload = json.loads(render_protocol(measurement))
-    assert {tool["name"] for tool in payload["tools"]} == set(MENU)
-    assert payload["measurement"]["name"] == "down_proj"
-    assert "actions" in payload["output_schema"]["properties"]
-    assert payload["rules"]
-    assert len(render_protocol(measurement)) < 4000
-
-
-def test_parse_actions_accepts_documented_forms_and_rejects_garbage():
-    two = parse_actions(
-        '{"actions":[{"op":"lowrank","params":{"rank":4}},{"op":"quantize","params":{"bits":8}}]}'
-    )
-    assert [a["op"] for a in two] == ["lowrank", "quantize"]
-    single = parse_actions('{"op":"quantize","params":{"bits":4}}')
-    assert single == [{"op": "quantize", "params": {"bits": 4}}]
-    with pytest.raises(ValueError, match="no JSON object"):
-        parse_actions("no structured reply here")
