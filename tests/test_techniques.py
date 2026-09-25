@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import torch
 import torch.nn as nn
 
 from isoquant.registry import list_tasks, list_techniques
-from isoquant.techniques.half_precision import HalfPrecision
 from isoquant.techniques.identity import Identity
 from isoquant.techniques.quantize_dynamic import QuantizeDynamic
 from isoquant.types import EvalContext
@@ -15,7 +13,6 @@ def test_builtin_techniques_registered():
     names = list_techniques()
     for expected in (
         "identity",
-        "half_precision",
         "quantize_dynamic",
         "quantize_lowrank",
         "torchao_int8",
@@ -45,12 +42,6 @@ def test_identity_is_noop():
     out = Identity().apply(model, EvalContext(device="cpu", seed=0))
     assert out is model
     assert (out.head.weight == w0).all()
-
-
-def test_half_precision_casts_weights():
-    model = MiniCausalLM()
-    HalfPrecision().apply(model, EvalContext(device="cpu", seed=0))
-    assert model.head.weight.dtype == torch.float16
 
 
 def test_dynamic_quant_rewrites_linear():

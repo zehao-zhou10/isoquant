@@ -6,15 +6,13 @@ import torch
 import torch.nn as nn
 
 from isoquant.metrics.size import measure_size
-from isoquant.techniques.half_precision import HalfPrecision
-from isoquant.types import EvalContext
 from tests.helpers import MiniCausalLM
 
 
-def test_half_precision_reduces_dtype_bytes():
+def test_dtype_change_reduces_bytes():
     model = MiniCausalLM()
     before = measure_size(model)
-    HalfPrecision().apply(model, EvalContext(device="cpu", seed=0))
+    model.half()
     after = measure_size(model)
     assert after["actual_weight_bytes"] < before["actual_weight_bytes"]
 

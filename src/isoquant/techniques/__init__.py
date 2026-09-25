@@ -2,7 +2,6 @@ from isoquant.techniques import (  # noqa: F401
     bitsandbytes_4bit,
     block_hadamard,
     channel_scales,
-    half_precision,
     hybrid_q4,
     identity,
     llama_model,
