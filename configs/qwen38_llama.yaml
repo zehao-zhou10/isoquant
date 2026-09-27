@@ -1,6 +1,7 @@
 name: qwen38-llama-frontier
 seed: 42
 output_dir: results
+accuracy_floor: 0.95   # a candidate must retain >= this fraction of the reference's accuracy
 
 task:
   name: llama_server
@@ -11,6 +12,11 @@ task:
   max_tokens: 64
   runs: 2
   warmup: 1
+  # Quality signal: generation-based accuracy on a standard MMLU sample (684 questions).
+  mcqa: true
+  # mcqa_n: 44         # cap for quick runs; omit to use the full 684-question MMLU sample
+  mcqa_max_tokens: 16
+  mcqa_temperature: 0.0
 
 techniques:
   - name: llama_model

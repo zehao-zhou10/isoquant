@@ -33,7 +33,7 @@ class QuantizeDynamic(Technique):
         linear_count = len(named_modules_of_types(model, (nn.Linear,)))
         if linear_count == 0:
             raise RuntimeError("quantize_dynamic found no nn.Linear layers to quantize")
-        model = model.to("cpu").eval()
+        model = model.to("cpu").float().eval()
         return torch.ao.quantization.quantize_dynamic(
             model,
             modules,

@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
+from isoquant.techniques.quant_grid import set_submodule
 from isoquant.types import EvalContext
 
 
@@ -43,18 +44,6 @@ class LowRankLinear(nn.Module):
         return out
 
 
-def _set_submodule(root: nn.Module, dotted: str, value: nn.Module) -> None:
-    parts = dotted.split(".")
-    parent: nn.Module | list = root
-    for part in parts[:-1]:
-        parent = parent[int(part)] if part.isdigit() else getattr(parent, part)
-    last = parts[-1]
-    if last.isdigit():
-        parent[int(last)] = value
-    else:
-        setattr(parent, last, value)
-
-
 def _quantize_linear(linear: nn.Linear, rank: int) -> LowRankLinear:
     weight = linear.weight.detach().float()
     out_features, in_features = weight.shape
@@ -83,6 +72,11 @@ class QuantizeLowRank(Technique):
 
     This is the SVDQuant pattern in miniature: the dominant directions stay
     exact, and quantization error lands on the smaller leftover.
+
+    Note: this is a *quality* edit, not a size win. The residual is stored as a
+    full per-row INT8 matrix, so the substrate is ~plain int8 (slightly larger,
+    with the low-rank factors on top). Density improves only if keeping the
+    dominant directions exact lets the int8 residual quantize more cleanly.
     """
 
     name = "quantize_lowrank"
@@ -104,5 +98,5 @@ class QuantizeLowRank(Technique):
         if not replacements:
             raise RuntimeError("quantize_lowrank found no nn.Linear layers")
         for name, module in replacements:
-            _set_submodule(model, name, _quantize_linear(module, self.rank))
+            set_submodule(model, name, _quantize_linear(module, self.rank))
         return model

@@ -7,6 +7,7 @@ size metric sees the real substrate, not an int8 stand-in.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -65,7 +66,7 @@ def quantize_per_row(weight: torch.Tensor, bits: int) -> tuple[torch.Tensor, tor
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
-    """Pack signed nibbles in [-8, 7] into uint8, two weights per byte along the last dim."""
+    """Pack signed nibbles in [-7, 7] into uint8, two weights per byte along the last dim."""
     if q.shape[-1] % 2:
         q = F.pad(q, (0, 1))
     unsigned = (q.to(torch.int16) + 8).to(torch.uint8)
@@ -92,6 +93,39 @@ def set_submodule(root: nn.Module, dotted: str, value: nn.Module) -> None:
         parent[int(last)] = value
     else:
         setattr(parent, last, value)
+
+
+def capture_linear_inputs(model: nn.Module, example_inputs: dict[str, Any]) -> dict[str, torch.Tensor]:
+    """Run one forward pass and record the input tensor each ``nn.Linear`` receives.
+
+    Used to feed a calibration batch into activation-aware techniques (GPTQ, the
+    activation-aware rank selection) without wiring hooks at the call site.
+    """
+    captured: dict[str, torch.Tensor] = {}
+    linears = [(name, m) for name, m in model.named_modules() if name and isinstance(m, nn.Linear)]
+    handles = []
+
+    def make_hook(name: str):
+        def hook(module, args, kwargs):
+            if name in captured:
+                return
+            input_ = args[0] if args else None
+            if input_ is None and isinstance(kwargs, dict):
+                input_ = kwargs.get("input")
+            if input_ is not None and torch.is_tensor(input_):
+                captured[name] = input_.detach()
+
+        return hook
+
+    try:
+        for name, module in linears:
+            handles.append(module.register_forward_pre_hook(make_hook(name), with_kwargs=True))
+        with torch.no_grad():
+            model(**example_inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return captured
 
 
 class IntLinear(nn.Module):
@@ -177,12 +211,322 @@ class IntLinear(nn.Module):
         return weight * self.channel_scale.float().view(1, -1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dt = x.dtype
         weight = self.dequantized_stored()
         if self.hadamard_block:
             x = block_hadamard(x, self.hadamard_block)
         else:
             weight = weight * self.channel_scale.float().view(1, -1)
-        return F.linear(x, weight, self.bias)
+        x = x.float()
+        return F.linear(x, weight, self.bias).to(dt)
+
+
+class GroupIntLinear(nn.Module):
+    """Drop-in for ``nn.Linear`` with per-group (consecutive input-channel) int scales.
+
+    Unlike ``IntLinear``'s single per-row scale, each group of ``group_size``
+    consecutive input channels has its own scale. That finer grid is what makes
+    GPTQ-style error compensation effective: with one coarse per-row scale the row-max
+    entry is always exact and there is little rounding error left to redistribute.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bits: int,
+        group_size: int,
+        bias: bool,
+        hadamard_block: int = 0,
+    ) -> None:
+        super().__init__()
+        if bits not in (4, 8):
+            raise ValueError("bits must be 4 or 8")
+        if group_size < 1:
+            raise ValueError("group_size must be >= 1")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.bits = bits
+        self.group_size = group_size
+        self.ngroups = (in_features + group_size - 1) // group_size
+        self.hadamard_block = hadamard_block
+        if bits == 4:
+            self.register_buffer(
+                "packed_weight",
+                torch.empty(out_features, (in_features + 1) // 2, dtype=torch.uint8),
+            )
+        else:
+            self.register_buffer("qweight", torch.empty(out_features, in_features, dtype=torch.int8))
+        self.register_buffer("scale", torch.empty(out_features, self.ngroups))
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    def load(
+        self,
+        codes: torch.Tensor,
+        scale: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> None:
+        """Store a GPTQ grid: ``codes`` int8 (out, in) and ``scale`` (out, ngroups)."""
+        self.scale = scale.detach().float()
+        if self.bits == 4:
+            self.packed_weight = pack_int4(codes)
+        else:
+            self.qweight = codes.detach().to(torch.int8)
+        if bias is not None:
+            self.bias = nn.Parameter(bias.detach().float(), requires_grad=False)
+
+    def dequantized(self) -> torch.Tensor:
+        if self.bits == 4:
+            codes = unpack_int4(self.packed_weight, self.in_features).float()
+        else:
+            codes = self.qweight.float()
+        group_of = torch.arange(self.in_features, device=codes.device) // self.group_size
+        return codes * self.scale.float()[:, group_of]
+
+    def reconstructed_weight(self) -> torch.Tensor:
+        """Weight in the original basis (the stored grid is in the rotated basis)."""
+        weight = self.dequantized()
+        if self.hadamard_block:
+            weight = block_hadamard(weight, self.hadamard_block)
+        return weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dt = x.dtype
+        weight = self.dequantized()
+        if self.hadamard_block:
+            x = block_hadamard(x, self.hadamard_block)
+        x = x.float()
+        return F.linear(x, weight, self.bias).to(dt)
+
+
+class LowRankQuantLinear(nn.Module):
+    """Drop-in for ``nn.Linear`` = full-precision low-rank branch + a per-group int residual.
+
+    ``W ≈ U @ V + Q`` where ``U`` (out, r), ``V`` (r, in) are kept at full precision and
+    ``Q`` is the per-group int residual (same grid as ``GroupIntLinear``). The low-rank
+    branch absorbs the activation-salient directions (the SVDQuant "outlier absorption"
+    branch), so the residual has no outliers and quantizes on a fine grid.
+    ``reconstructed_weight`` returns ``U @ V + Q`` so the size metric counts the low-rank
+    bytes and the int residual honestly, not just the residual.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bits: int,
+        group_size: int,
+        rank: int,
+        bias: bool,
+        hadamard_block: int = 0,
+    ) -> None:
+        super().__init__()
+        if bits not in (4, 8):
+            raise ValueError("bits must be 4 or 8")
+        if group_size < 1:
+            raise ValueError("group_size must be >= 1")
+        if rank < 0:
+            raise ValueError("rank must be >= 0")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.bits = bits
+        self.group_size = group_size
+        self.ngroups = (in_features + group_size - 1) // group_size
+        self.rank = rank
+        self.hadamard_block = hadamard_block
+        self.register_buffer("U", torch.empty(out_features, rank))
+        self.register_buffer("V", torch.empty(rank, in_features))
+        if bits == 4:
+            self.register_buffer(
+                "packed_weight",
+                torch.empty(out_features, (in_features + 1) // 2, dtype=torch.uint8),
+            )
+        else:
+            self.register_buffer("qweight", torch.empty(out_features, in_features, dtype=torch.int8))
+        self.register_buffer("scale", torch.empty(out_features, self.ngroups))
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    def load(
+        self,
+        U: torch.Tensor,
+        V: torch.Tensor,
+        codes: torch.Tensor,
+        scale: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> None:
+        """Store a SVDQuant split: low-rank factors ``U``/``V`` and the int residual grid."""
+        self.U = U.detach().float()
+        self.V = V.detach().float()
+        self.scale = scale.detach().float()
+        if self.bits == 4:
+            self.packed_weight = pack_int4(codes)
+        else:
+            self.qweight = codes.detach().to(torch.int8)
+        if bias is not None:
+            self.bias = nn.Parameter(bias.detach().float(), requires_grad=False)
+
+    def low_rank(self) -> torch.Tensor:
+        return self.U @ self.V
+
+    def dequant_residual(self) -> torch.Tensor:
+        if self.bits == 4:
+            codes = unpack_int4(self.packed_weight, self.in_features).float()
+        else:
+            codes = self.qweight.float()
+        group_of = torch.arange(self.in_features, device=codes.device) // self.group_size
+        return codes * self.scale.float()[:, group_of]
+
+    def reconstructed_weight(self) -> torch.Tensor:
+        """Weight in the original basis (low-rank branch + residual are in the rotated basis)."""
+        weight = self.low_rank() + self.dequant_residual()
+        if self.hadamard_block:
+            weight = block_hadamard(weight, self.hadamard_block)
+        return weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dt = x.dtype
+        weight = self.low_rank() + self.dequant_residual()
+        if self.hadamard_block:
+            x = block_hadamard(x, self.hadamard_block)
+        x = x.float()
+        return F.linear(x, weight, self.bias).to(dt)
+
+
+class AWQLinear(nn.Module):
+    """Drop-in for ``nn.Linear`` with AWQ activation-aware per-channel scaling + a per-group int grid.
+
+    The stored weight is ``W' = W * diag(s)`` on the per-group int grid; at inference the
+    activation is divided by the same per-channel scale ``s`` so the (exact) output is
+    unchanged. The scale ``s`` is larger on activation-salient channels, which shrinks the
+    "polluter" channels (large weight, negligible activation) inside the stored grid so they
+    stop inflating the group step, while the salient channels keep a fine grid.
+    """
+
+    def __init__(self, in_features: int, out_features: int, bits: int, group_size: int, bias: bool) -> None:
+        super().__init__()
+        if bits not in (4, 8):
+            raise ValueError("bits must be 4 or 8")
+        if group_size < 1:
+            raise ValueError("group_size must be >= 1")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.bits = bits
+        self.group_size = group_size
+        self.ngroups = (in_features + group_size - 1) // group_size
+        if bits == 4:
+            self.register_buffer(
+                "packed_weight",
+                torch.empty(out_features, (in_features + 1) // 2, dtype=torch.uint8),
+            )
+        else:
+            self.register_buffer("qweight", torch.empty(out_features, in_features, dtype=torch.int8))
+        self.register_buffer("scale", torch.empty(out_features, self.ngroups))
+        self.register_buffer("channel_scale", torch.ones(in_features))
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    def load(
+        self,
+        codes: torch.Tensor,
+        scale: torch.Tensor,
+        channel_scale: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> None:
+        self.scale = scale.detach().float()
+        self.channel_scale = channel_scale.detach().float().reshape(-1)
+        if self.bits == 4:
+            self.packed_weight = pack_int4(codes)
+        else:
+            self.qweight = codes.detach().to(torch.int8)
+        if bias is not None:
+            self.bias = nn.Parameter(bias.detach().float(), requires_grad=False)
+
+    def dequant_residual(self) -> torch.Tensor:
+        if self.bits == 4:
+            codes = unpack_int4(self.packed_weight, self.in_features).float()
+        else:
+            codes = self.qweight.float()
+        group_of = torch.arange(self.in_features, device=codes.device) // self.group_size
+        return codes * self.scale.float()[:, group_of]
+
+    def reconstructed_weight(self) -> torch.Tensor:
+        return self.dequant_residual() / self.channel_scale.float().view(1, -1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dt = x.dtype
+        return F.linear(x.float() / self.channel_scale.float().view(1, -1), self.dequant_residual(), self.bias).to(dt)
+
+
+class VQLinear(nn.Module):
+    """Drop-in for ``nn.Linear`` quantized with a learned vector codebook (GPTVQ/AQLM-style).
+
+    Each row is split into sub-vectors of length ``sub_size``; every sub-vector is replaced
+    by the nearest entry of a shared codebook of ``codebook_size`` codewords. Codes are stored
+    as one byte per sub-vector, so the effective rate is ``8 / sub_size`` bits/weight (plus the
+    small shared codebook). Because a whole sub-vector is chosen jointly, correlated weights are
+    captured far more efficiently than scalar int at the same rate.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        sub_size: int,
+        codebook_size: int,
+        bias: bool,
+        hadamard_block: int = 0,
+    ) -> None:
+        super().__init__()
+        if sub_size < 1 or in_features % sub_size:
+            raise ValueError("sub_size must divide in_features and be >= 1")
+        if not 2 <= codebook_size <= 256:
+            raise ValueError("codebook_size must be in [2, 256] (one byte per code)")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.sub_size = sub_size
+        self.codebook_size = codebook_size
+        self.nsub = in_features // sub_size
+        self.hadamard_block = hadamard_block
+        self.register_buffer("codebook", torch.empty(codebook_size, sub_size))
+        self.register_buffer("codes", torch.empty(out_features, self.nsub, dtype=torch.uint8))
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    def load(
+        self,
+        codes: torch.Tensor,
+        codebook: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> None:
+        self.codes = codes.detach().to(torch.uint8)
+        self.codebook = codebook.detach().float()
+        if bias is not None:
+            self.bias = nn.Parameter(bias.detach().float(), requires_grad=False)
+
+    def reconstructed_weight(self) -> torch.Tensor:
+        """Weight in the original basis (the codebook lookup is in the rotated basis)."""
+        weight = self.codebook[self.codes.long()].reshape(self.out_features, self.in_features)
+        if self.hadamard_block:
+            weight = block_hadamard(weight, self.hadamard_block)
+        return weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dt = x.dtype
+        weight = self.codebook[self.codes.long()].reshape(self.out_features, self.in_features)
+        if self.hadamard_block:
+            x = block_hadamard(x, self.hadamard_block)
+        x = x.float()
+        return F.linear(x, weight, self.bias).to(dt)
 
 
 def quantize_linear(

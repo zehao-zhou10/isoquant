@@ -1,0 +1,31 @@
+# Real 0.8B Qwen 3.5 — fast subset (no heavy VQ) to measure technique speed/quality on CPU.
+name: qwen35-08b-fast
+seed: 7
+device: cpu
+output_dir: results
+skip_train: true
+batch_size: 2
+accuracy_floor: 0.90
+
+task:
+  name: real_qwen
+  model_name: Qwen/Qwen3.5-0.8B
+  dtype: float32
+  seq_len: 128
+
+techniques:
+  - name: hybrid_q4
+    incoherence: hadamard
+    hadamard_block: 128
+    protect_output_gate: true
+  - name: quantize_gptq
+    bits: 4
+    group_size: 128
+    hadamard_block: 128
+    protect_output_gate: true
+  - name: svdquant
+    bits: 4
+    group_size: 128
+    rank: 8
+    hadamard_block: 128
+    protect_output_gate: true

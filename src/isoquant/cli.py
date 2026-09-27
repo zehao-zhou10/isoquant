@@ -7,7 +7,7 @@ from pathlib import Path
 
 from isoquant import __version__
 from isoquant.compare import format_table, load_results, pareto_front, render_markdown
-from isoquant.config import load_config
+from isoquant.config import load_comparison_config, load_config
 from isoquant.hardware import capture_hardware, capture_versions
 from isoquant.registry import list_tasks, list_techniques
 from isoquant.runner import run_experiment
@@ -26,6 +26,43 @@ def main(argv: list[str] | None = None) -> int:
 
     cmp_p = sub.add_parser("compare", help="Compare saved result JSON files")
     cmp_p.add_argument("path", type=Path, help="Result file or directory")
+
+    cc_p = sub.add_parser(
+        "compare-candidates",
+        help="Score candidate GGUFs against the locked reference (spawns a benchmark server per candidate)",
+    )
+    cc_p.add_argument("config", type=Path, help="Path to compare-candidates YAML")
+
+    ev_p = sub.add_parser(
+        "evaluate",
+        help="Evaluate base + transformed models on perplexity + MMLU (stops/restarts the 27B server)",
+    )
+    ev_p.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
+    ev_p.add_argument(
+        "--candidates",
+        default="bf16,quantize_gptq,svdquant,quantize_vq,quantize_awq",
+        help="Comma list: bf16,quantize_gptq,svdquant,quantize_vq,quantize_awq",
+    )
+    ev_p.add_argument("--device", default="cuda:0")
+    ev_p.add_argument("--seed", type=int, default=7)
+    ev_p.add_argument("--mmlu-batch", type=int, default=64)
+    ev_p.add_argument("--vq-iters", type=int, default=40, help="VQ KMeans iterations (lower = faster, e.g. 15)")
+    ev_p.add_argument("--vq-sub-size", type=int, default=4, help="VQ sub-vector size: 4=2-bit, 2=4-bit (must divide in_features)")
+    ev_p.add_argument("--ppl-only", action="store_true", help="skip MMLU, run perplexity only (fast)")
+    ev_p.add_argument("--mmlu-subset", type=int, default=None, help="only run the first N MMLU questions")
+    ev_p.add_argument("--no-cache", action="store_true", help="do not load or save transform checkpoints (always re-transform)")
+    ev_p.add_argument("--cache-dir", default="results/evaluate/cache", help="directory for cached transformed models")
+    ev_p.add_argument("--ppl-text", default=None, help="Path to perplexity reference text (overrides --ppl-corpus)")
+    ev_p.add_argument("--ppl-corpus", default="wikitext2", choices=["wikitext2", "builtin"], help="ppl source: wikitext2 (sliding window) or builtin passage")
+    ev_p.add_argument("--ppl-wikitext", default="results/data/wikitext2_test.txt", help="WikiText-2 test text path (for --ppl-corpus wikitext2)")
+    ev_p.add_argument("--ppl-tokens", type=int, default=None, help="cap ppl tokens for fast iteration (default: full corpus)")
+    ev_p.add_argument("--ppl-block", type=int, default=2048, help="sliding-window block size in tokens (default: 2048)")
+    ev_p.add_argument("--protect-recurrent", action="store_true", help="keep recurrence/lm_head at int8 (default: true 4-bit)")
+    ev_p.add_argument("--protect-output-gate", action="store_true")
+    ev_p.add_argument("--no-server", action="store_true", help="do not stop/restart the 27B manager (assume GPU free)")
+    ev_p.add_argument("--dry-run", action="store_true")
+    ev_p.add_argument("--stop-timeout", type=int, default=180)
+    ev_p.add_argument("--start-timeout", type=int, default=300)
 
     sub.add_parser("list", help="List registered techniques and tasks")
     sub.add_parser("doctor", help="Show hardware and optional dependency versions")
@@ -49,6 +86,17 @@ def main(argv: list[str] | None = None) -> int:
         out.write_text(md, encoding="utf-8")
         print(f"Wrote {out}")
         return 0
+    if args.cmd == "compare-candidates":
+        from isoquant.candidates import run_candidate_comparison
+
+        cfg = load_comparison_config(args.config)
+        run_candidate_comparison(cfg)
+        return 0
+    if args.cmd == "evaluate":
+        from isoquant.evaluate import run_evaluate
+
+        args.candidates = [c.strip() for c in args.candidates.split(",") if c.strip()]
+        return run_evaluate(args)
     if args.cmd == "list":
         print("Techniques:")
         for name in list_techniques():

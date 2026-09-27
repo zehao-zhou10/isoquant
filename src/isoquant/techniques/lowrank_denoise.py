@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
+from isoquant.techniques.quant_grid import capture_linear_inputs
 from isoquant.techniques.spectral_energy import rank_for_energy
 from isoquant.types import EvalContext
 
@@ -26,37 +27,6 @@ def _reliability(gap: float) -> str:
     return "low"
 
 
-def _capture_linear_inputs(model: nn.Module, example_inputs: dict[str, Any]) -> dict[str, torch.Tensor]:
-    """Run one forward pass and record the input tensor each nn.Linear receives."""
-    captured: dict[str, torch.Tensor] = {}
-    linears = [(name, m) for name, m in model.named_modules() if name and isinstance(m, nn.Linear)]
-    handles = []
-
-    def make_hook(name: str):
-        def hook(module, args, kwargs):
-            if name in captured:
-                return
-            input_ = args[0] if args else None
-            if input_ is None and isinstance(kwargs, dict):
-                input_ = kwargs.get("input")
-            if input_ is not None and torch.is_tensor(input_):
-                captured[name] = input_.detach()
-
-        return hook
-
-    try:
-        for name, module in linears:
-            handles.append(module.register_forward_pre_hook(make_hook(name), with_kwargs=True))
-        with torch.no_grad():
-            model(**example_inputs)
-    except Exception:
-        captured = {}
-    finally:
-        for handle in handles:
-            handle.remove()
-    return captured
-
-
 def _split_inputs(inputs: dict[str, Any], first: bool = True) -> dict[str, Any]:
     """Split a batch of example tensors into two disjoint halves along dim 0.
 
@@ -73,21 +43,82 @@ def _split_inputs(inputs: dict[str, Any], first: bool = True) -> dict[str, Any]:
     return out
 
 
-def _rel_tail(x: torch.Tensor, u: torch.Tensor, s: torch.Tensor, vh: torch.Tensor, rank: int, weight: torch.Tensor) -> float:
+def _rel_tail(x: torch.Tensor, u: torch.Tensor, s: torch.Tensor, vh: torch.Tensor, kept: list[int], weight: torch.Tensor) -> float:
     """Fraction of the layer's output energy on input ``x`` attributable to the tail.
 
-    With ``W = U S Vh`` and the kept rank ``r``, the discarded part is
-    ``W - W_r = U[:, r:] S[r:] Vh[r:, :]``. This returns
-    ``|| x (W - W_r)^T ||^2 / (|| x W^T ||^2 + eps)`` in [0, 1] — how much of the
-    output this layer actually produces from its discarded directions.
+    With ``W = U S Vh`` and a kept direction set ``kept``, the discarded part is the
+    complement. This returns ``|| x (W - W_kept)^T ||^2 / (|| x W^T ||^2 + eps)`` in
+    [0, 1] — how much of the output this layer actually produces from its discarded
+    directions.
     """
-    if rank >= s.numel():
+    n = int(s.numel())
+    kept_set = set(kept)
+    tail_idx = [k for k in range(n) if k not in kept_set]
+    if not tail_idx:
         return 0.0
     x = x.reshape(-1, int(weight.shape[1])).float()
-    vh_t, s_t, u_t = vh[rank:], s[rank:], u[:, rank:]
-    tail = ((x @ vh_t.t()) * s_t) @ u_t.t()
+    tail = ((x @ vh[tail_idx].t()) * s[tail_idx]) @ u[:, tail_idx].t()
     total = ((x @ vh.t()) * s) @ u.t()
     return float(tail.norm() ** 2 / (total.norm() ** 2 + 1e-12))
+
+
+def weighted_singular_energies(s: torch.Tensor, vh: torch.Tensor, c_x: torch.Tensor) -> torch.Tensor:
+    """Activation-weighted energy of each singular direction.
+
+    ``w_k = s_k^2 (v_k^T C_x v_k)``. When the input covariance ``C_x`` is the identity
+    this is just ``s_k^2`` (plain energy); otherwise it reweights each direction by how
+    much of the *actual* activation distribution it touches — a large-singular-value
+    direction the activations never use drops in weight, and a small one they lean on
+    rises. This is the activation-aware rank criterion (cf. SVD on ``W G_x^{1/2}`).
+    """
+    vh_f = vh.float()
+    c_x = c_x.float()
+    # diag(vh @ C_x @ vh^T)[k] = (vh @ C_x)[k] . vh[k]
+    vcv = ((vh_f @ c_x) * vh_f).sum(dim=-1)
+    return (s.float() ** 2) * vcv
+
+
+def select_directions(
+    energies: torch.Tensor,
+    *,
+    energy: float | None = None,
+    relative_floor: float | None = None,
+    min_rank: int = 1,
+    max_rank_frac: float | None = None,
+) -> list[int]:
+    """Pick which singular directions to keep, ranked by a per-direction energy.
+
+    ``relative_floor`` (preferred if set): keep directions with energy >= ``relative_floor``
+    x the max. Otherwise ``energy``: the smallest set (highest energy first) covering
+    ``energy`` of the total. ``min_rank`` / ``max_rank_frac`` bound the count, filling or
+    cutting in energy order. Returns indices into the (SVD-ordered) singular vectors.
+    """
+    n = int(energies.numel())
+    order = torch.argsort(energies, descending=True).tolist()
+    if relative_floor is not None:
+        max_e = float(energies[order[0]])
+        keep = [k for k in order if float(energies[k]) >= relative_floor * max_e]
+    elif energy is not None:
+        total = float(energies.sum())
+        acc, keep = 0.0, []
+        for k in order:
+            keep.append(k)
+            acc += float(energies[k])
+            if acc >= energy * total:
+                break
+    else:
+        keep = list(order)
+    if len(keep) < min_rank:
+        for k in order:
+            if k not in keep:
+                keep.append(k)
+            if len(keep) >= min_rank:
+                break
+    if max_rank_frac is not None:
+        cap = max(1, round(max_rank_frac * n))
+        if len(keep) > cap:
+            keep = sorted(keep, key=lambda k: float(energies[k]), reverse=True)[:cap]
+    return keep
 
 
 def decide_cut(
@@ -127,11 +158,19 @@ class LowRankDenoise(Technique):
     the spectral gap (last kept / first discarded), and a high/medium/low flag for
     how confidently the tail can be called noise.
 
+    Rank selection is on plain Frobenius energy by default (input-agnostic). Set
+    ``activation_aware=True`` to condition the rank on the activations: each direction
+    is then ranked by its output-energy contribution under the input distribution,
+    ``s_k^2 v_k^T C_x v_k``, so a large direction the data never uses can be dropped
+    while a small one it leans on is kept. This needs a ``ctx.example_inputs``
+    calibration batch (it is the activation-aware upgrade the plain SVD lacks).
+
     Two opt-in verifiers gate the cut on measured behavior instead of a blind energy
     cutoff:
 
-    * ``guard_max_rel_change`` — revert any tensor whose output moves more than this
-      fraction on the context's example inputs.
+    * ``guard_max_rel_change`` — revert any tensor whose discarded tail carries more than
+      this *fraction of output energy* (‖x(W−W_r)ᵀ‖²/‖xWᵀ‖²) on the context's example
+      inputs — the same scale as the overfit ratio, so both thresholds are comparable.
     * ``overfit_ratio_min`` (with an optional ``max_heldout_rel_change`` floor) — cut a
       tail only when it fires on a train-proxy batch but not a held-out batch
       (``rel_tail_train / rel_tail_hold >= overfit_ratio_min``), so the edit removes
@@ -153,6 +192,7 @@ class LowRankDenoise(Technique):
         guard_max_rel_change: float | None = None,
         overfit_ratio_min: float | None = None,
         max_heldout_rel_change: float | None = None,
+        activation_aware: bool = False,
     ) -> None:
         super().__init__(
             energy=energy,
@@ -164,6 +204,7 @@ class LowRankDenoise(Technique):
             guard_max_rel_change=guard_max_rel_change,
             overfit_ratio_min=overfit_ratio_min,
             max_heldout_rel_change=max_heldout_rel_change,
+            activation_aware=activation_aware,
         )
         if not 0.0 < energy <= 1.0:
             raise ValueError("energy must be in (0, 1]")
@@ -173,6 +214,8 @@ class LowRankDenoise(Technique):
             raise ValueError("overfit_ratio_min must be > 0")
         if max_heldout_rel_change is not None and max_heldout_rel_change <= 0.0:
             raise ValueError("max_heldout_rel_change must be > 0")
+        if activation_aware and overfit_ratio_min is not None:
+            raise ValueError("activation_aware and overfit_ratio_min are mutually exclusive rank-selection modes")
         self.energy = energy
         self.relative_floor = relative_floor
         self.min_rank = max(1, int(min_rank))
@@ -182,6 +225,7 @@ class LowRankDenoise(Technique):
         self.guard_max_rel_change = guard_max_rel_change
         self.overfit_ratio_min = overfit_ratio_min
         self.max_heldout_rel_change = max_heldout_rel_change
+        self.activation_aware = activation_aware
         self.report: list[dict[str, Any]] = []
         self.summary: dict[str, Any] = {}
 
@@ -222,15 +266,24 @@ class LowRankDenoise(Technique):
             raise RuntimeError("lowrank_denoise found no in-scope nn.Linear layers")
 
         overfit = self.overfit_ratio_min is not None
+        activation_aware = self.activation_aware
         train_captured: dict[str, torch.Tensor] = {}
         hold_captured: dict[str, torch.Tensor] = {}
-        guard_inputs: dict[str, torch.Tensor] = {}
+        act_captured: dict[str, torch.Tensor] = {}
         if overfit:
             train_in, hold_in = self._resolve_overfit_splits(ctx)
-            train_captured = _capture_linear_inputs(model, train_in)
-            hold_captured = _capture_linear_inputs(model, hold_in)
-        elif self.guard_max_rel_change is not None and getattr(ctx, "example_inputs", None):
-            guard_inputs = _capture_linear_inputs(model, ctx.example_inputs)
+            train_captured = capture_linear_inputs(model, train_in)
+            hold_captured = capture_linear_inputs(model, hold_in)
+        else:
+            need_capture = activation_aware or self.guard_max_rel_change is not None
+            example = getattr(ctx, "example_inputs", None)
+            if need_capture and example:
+                act_captured = capture_linear_inputs(model, example)
+            elif activation_aware:
+                raise RuntimeError(
+                    "lowrank_denoise activation_aware mode needs ctx.example_inputs "
+                    "(a calibration batch) to condition the rank on the activations"
+                )
 
         self.report = []
         with torch.no_grad():
@@ -238,39 +291,77 @@ class LowRankDenoise(Technique):
                 original = module.weight.detach()
                 weight = original.float()
                 u, s, vh = torch.linalg.svd(weight, full_matrices=False)
-                rank = self._pick_rank(s)
-                reconstructed = (u[:, :rank] * s[:rank]) @ vh[:rank, :]
+                n = int(s.numel())
+                weighted = None
+
+                if activation_aware:
+                    act = act_captured.get(name)
+                    if act is None:
+                        raise RuntimeError(f"lowrank_denoise activation_aware: no calibration input captured for {name}")
+                    in_features = int(original.shape[1])
+                    x = act.reshape(-1, in_features).float()
+                    c_x = (x.t() @ x) / max(int(x.shape[0]), 1)
+                    weighted = weighted_singular_energies(s, vh, c_x)
+                    kept = select_directions(
+                        weighted,
+                        energy=self.energy,
+                        relative_floor=self.relative_floor,
+                        min_rank=self.min_rank,
+                        max_rank_frac=self.max_rank_frac,
+                    )
+                    rank_basis = "activation"
+                else:
+                    kept = list(range(self._pick_rank(s)))
+                    rank_basis = "energy"
+
+                reconstructed = (u[:, kept] * s[kept]) @ vh[kept, :]
+                kept_rank = len(kept)
                 total_energy = float((s**2).sum().item())
-                kept_energy = float((s[:rank] ** 2).sum().item()) / max(total_energy, 1e-12)
-                spectral_gap = math.inf if rank >= s.numel() else float(s[rank - 1] / max(s[rank], 1e-12))
-                reliability = "kept-all" if rank >= s.numel() else _reliability(spectral_gap)
+                kept_energy = float((s[kept] ** 2).sum().item()) / max(total_energy, 1e-12)
+                kept_set = set(kept)
+                if kept_rank >= n:
+                    spectral_gap = math.inf
+                    reliability = "kept-all"
+                elif rank_basis == "energy":
+                    spectral_gap = float(s[kept_rank - 1] / max(s[kept_rank], 1e-12))
+                    reliability = _reliability(spectral_gap)
+                else:
+                    kept_w = [float(weighted[k]) for k in kept]
+                    disc_w = [float(weighted[k]) for k in range(n) if k not in kept_set]
+                    spectral_gap = (min(kept_w) / max(max(disc_w), 1e-12)) if disc_w else math.inf
+                    reliability = _reliability(spectral_gap) if disc_w else "kept-all"
 
                 record: dict[str, Any] = {
                     "name": name,
                     "out_features": int(original.shape[0]),
                     "in_features": int(original.shape[1]),
-                    "kept_rank": int(rank),
-                    "total_rank": int(s.numel()),
+                    "kept_rank": kept_rank,
+                    "total_rank": n,
+                    "kept_directions": sorted(kept),
                     "energy_retained": round(kept_energy, 6),
+                    "rank_basis": rank_basis,
                     "spectral_gap": None if math.isinf(spectral_gap) else round(spectral_gap, 4),
                     "reliability": reliability,
                 }
+                if weighted is not None:
+                    total_w = float(weighted.sum())
+                    record["weighted_energy_retained"] = round(float(weighted[kept].sum()) / max(total_w, 1e-12), 6)
 
-                if rank >= s.numel():
+                if kept_rank >= n:
                     self.report.append(record)
                     continue
 
                 if overfit:
                     self._apply_overfit_decision(
-                        record, name, weight, u, s, vh, rank, original, module, train_captured, hold_captured
+                        record, name, weight, u, s, vh, kept, original, module, train_captured, hold_captured
                     )
                     continue
 
-                if guard_inputs and name in guard_inputs:
-                    x = guard_inputs[name].reshape(-1, int(original.shape[1])).float()
-                    out_change = (x @ (weight - reconstructed).t()).norm()
-                    out_original = (x @ weight.t()).norm()
-                    rel_change = float(out_change / max(out_original, 1e-8))
+                if self.guard_max_rel_change is not None and act_captured and name in act_captured:
+                    x = act_captured[name].reshape(-1, int(original.shape[1])).float()
+                    # Same scale as the overfit path: fraction of output *energy* (squared),
+                    # so a threshold here means the same thing as one in the overfit branch.
+                    rel_change = _rel_tail(x, u, s, vh, kept, weight)
                     record["output_rel_change"] = round(rel_change, 6)
                     if rel_change > self.guard_max_rel_change:
                         # Too much output movement: this tail was signal, not noise. Revert.
@@ -293,7 +384,7 @@ class LowRankDenoise(Technique):
         u: torch.Tensor,
         s: torch.Tensor,
         vh: torch.Tensor,
-        rank: int,
+        kept: list[int],
         original: torch.Tensor,
         module: nn.Linear,
         train_captured: dict[str, torch.Tensor],
@@ -308,8 +399,8 @@ class LowRankDenoise(Technique):
             self.report.append(record)
             return
 
-        rel_train = _rel_tail(x_train, u, s, vh, rank, weight)
-        rel_hold = _rel_tail(x_hold, u, s, vh, rank, weight)
+        rel_train = _rel_tail(x_train, u, s, vh, kept, weight)
+        rel_hold = _rel_tail(x_hold, u, s, vh, kept, weight)
         ratio = rel_train / (rel_hold + 1e-12)
         record["rel_tail_train"] = round(rel_train, 6)
         record["rel_tail_hold"] = round(rel_hold, 6)
@@ -317,7 +408,7 @@ class LowRankDenoise(Technique):
         cut = decide_cut(rel_train, rel_hold, self.overfit_ratio_min, self.max_heldout_rel_change)
         record["decision"] = "cut" if cut else "kept-general"
         if cut:
-            module.weight.copy_(((u[:, :rank] * s[:rank]) @ vh[:rank, :]).to(original.dtype))
+            module.weight.copy_(((u[:, kept] * s[kept]) @ vh[kept, :]).to(original.dtype))
         self.report.append(record)
 
     def _summarize(self) -> dict[str, Any]:
@@ -327,7 +418,7 @@ class LowRankDenoise(Technique):
         for record in self.report:
             reliability_counts[record["reliability"]] = reliability_counts.get(record["reliability"], 0) + 1
         energies = [r["energy_retained"] for r in self.report]
-        removed = [r for r in self.report if r["kept_rank"] < r["total_rank"]]
+        removed = [r for r in self.report if r["kept_rank"] < r["total_rank"] and not r.get("reverted")]
         summary: dict[str, Any] = {
             "n_tensors": len(self.report),
             "n_removed_tail": len(removed),

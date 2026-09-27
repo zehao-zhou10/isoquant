@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from isoquant.compare import format_table, pareto_front
 from isoquant.runner import run_llama_experiment
 from isoquant.tasks.llama_server import LlamaServer
@@ -52,6 +54,29 @@ def test_llama_runner_scores_reference_not_bf16(tmp_path):
     assert candidate.metrics["compression_ratio"] > 1.0
     assert candidate.metrics["accuracy_retention"] > 1.0
     assert (tmp_path / "ci-qwen38" / "summary.json").exists()
+
+
+def test_fill_relative_no_baseline_does_not_vacuously_pass():
+    from isoquant.runner import _fill_relative_metrics
+    from isoquant.types import MetricBundle
+
+    # No baseline measured (reference failed): retention stays None (verdict "n/a"),
+    # NOT 1.0, which would let a candidate clear the floor for no reason.
+    cand = MetricBundle(accuracy=0.9, quality_score=0.9)
+    _fill_relative_metrics(cand, None)
+    assert cand.accuracy_retention is None
+    assert cand.compression_ratio == 1.0
+
+    # The reference row itself is 1.0 by definition.
+    ref = MetricBundle(accuracy=0.8, quality_score=0.8)
+    _fill_relative_metrics(ref, None, is_baseline=True)
+    assert ref.accuracy_retention == 1.0
+
+    # A valid baseline still computes retention (chance-corrected when present).
+    base = MetricBundle(accuracy=0.8, quality_score=0.8, extra={"accuracy_cc": 0.667})
+    cand2 = MetricBundle(accuracy=0.76, quality_score=0.76, extra={"accuracy_cc": 0.64})
+    _fill_relative_metrics(cand2, base)
+    assert cand2.accuracy_retention == pytest.approx(0.64 / 0.667)
 
 
 def test_pareto_and_table():

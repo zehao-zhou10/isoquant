@@ -13,9 +13,12 @@ from isoquant.types import EvalContext
 _INT8_ROLES = {"recurrence", "lm_head"}
 
 
-def bits_for(name: str, protect_output_gate: bool) -> int:
+def bits_for(name: str, protect_output_gate: bool, protect_recurrent: bool = True) -> int:
+    """Bits for a named linear. With ``protect_recurrent`` off, the recurrence/lm_head
+    linears drop to the same grid as everything else (true 4-bit), per the finding that
+    the recurrent half of a Gated-DeltaNet hybrid quantizes cleanly at 4-bit."""
     role = classify_tensor(name)
-    if role in _INT8_ROLES:
+    if protect_recurrent and role in _INT8_ROLES:
         return 8
     if protect_output_gate and role == "output_gate":
         return 8
@@ -38,10 +41,12 @@ class ProtectGates(Technique):
 
     name = "protect_gates"
     kind = "compressive"
+    terminal = True
 
-    def __init__(self, protect_output_gate: bool = False) -> None:
-        super().__init__(protect_output_gate=protect_output_gate)
+    def __init__(self, protect_output_gate: bool = False, protect_recurrent: bool = True) -> None:
+        super().__init__(protect_output_gate=protect_output_gate, protect_recurrent=protect_recurrent)
         self.protect_output_gate = protect_output_gate
+        self.protect_recurrent = protect_recurrent
 
     def apply(self, model: nn.Module, ctx: EvalContext) -> nn.Module:
         del ctx
@@ -54,6 +59,6 @@ class ProtectGates(Technique):
         if not named:
             raise RuntimeError("protect_gates found no nn.Linear layers")
         for name, module in named:
-            bits = bits_for(name, self.protect_output_gate)
+            bits = bits_for(name, self.protect_output_gate, self.protect_recurrent)
             set_submodule(model, name, quantize_linear(module, bits))
         return model

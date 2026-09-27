@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import re
 import time
@@ -37,7 +38,12 @@ def _task_from_config(cfg: dict[str, Any]) -> Any:
     spec = dict(cfg["task"])
     name = spec.pop("name")
     cls = get_task(name)
-    return cls(**spec)
+    params = inspect.signature(cls.__init__).parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs = spec
+    else:
+        kwargs = {key: value for key, value in spec.items() if key in params}
+    return cls(**kwargs)
 
 
 def _resolve_device(requested: str) -> str:
@@ -69,16 +75,30 @@ def _weight_bytes(metrics: MetricBundle) -> int | None:
     return None
 
 
-def _fill_relative_metrics(metrics: MetricBundle, baseline: MetricBundle | None) -> None:
-    if baseline is None:
+def _fill_relative_metrics(
+    metrics: MetricBundle, baseline: MetricBundle | None, is_baseline: bool = False
+) -> None:
+    if is_baseline:
+        # This row IS the reference: retention is 1.0 by definition.
         metrics.compression_ratio = 1.0
         metrics.accuracy_retention = 1.0
+        return
+    if baseline is None:
+        # No baseline was measured — leave retention unset (verdict "n/a").
+        # Defaulting to 1.0 here would let a candidate vacuously clear the floor.
+        metrics.compression_ratio = 1.0
+        metrics.accuracy_retention = None
         return
     baseline_bytes = _weight_bytes(baseline)
     candidate_bytes = _weight_bytes(metrics)
     if baseline_bytes:
         metrics.compression_ratio = baseline_bytes / max(candidate_bytes or baseline_bytes, 1)
-    if baseline.quality_score and metrics.quality_score:
+    # Prefer chance-corrected accuracy for the retention floor (bias-aware); fall back to raw.
+    b_cc = (baseline.extra or {}).get("accuracy_cc")
+    m_cc = (metrics.extra or {}).get("accuracy_cc")
+    if b_cc not in (None, 0) and m_cc is not None:
+        metrics.accuracy_retention = m_cc / b_cc
+    elif baseline.quality_score and metrics.quality_score:
         metrics.accuracy_retention = metrics.quality_score / baseline.quality_score
     elif baseline.accuracy not in (None, 0) and metrics.accuracy is not None:
         metrics.accuracy_retention = metrics.accuracy / baseline.accuracy
@@ -132,6 +152,7 @@ def _llama_metrics(task: LlamaServer, model_id: str) -> MetricBundle:
     return MetricBundle(
         perplexity=quality.get("perplexity"),
         quality_score=quality.get("quality_score"),
+        accuracy=quality.get("accuracy"),
         num_params=n_params,
         num_nonzero=n_params,
         state_dict_bytes=size_bytes,
@@ -219,7 +240,7 @@ def run_llama_experiment(cfg: dict[str, Any], task: LlamaServer) -> list[RunResu
         duration = time.perf_counter() - started
         if model_id == reference_model and notes == "":
             baseline_metrics = metrics
-        _fill_relative_metrics(metrics, baseline_metrics)
+        _fill_relative_metrics(metrics, baseline_metrics, is_baseline=(model_id == reference_model and notes == ""))
         params = technique.describe() if hasattr(technique, "describe") else {"model": model_id, "role": role}
         result = RunResult(
             experiment=str(cfg.get("name")),
@@ -239,14 +260,16 @@ def run_llama_experiment(cfg: dict[str, Any], task: LlamaServer) -> list[RunResu
 
     payload = [r.as_dict() for r in results]
     (output_dir / "summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    floor = float(cfg.get("accuracy_floor", 0.95) or 0.95)
     markdown = render_markdown(
         payload,
         str(cfg.get("name")),
         transform_source=transform_source,
         reference_model=reference_model,
+        floor=floor,
     )
     (output_dir / "summary.md").write_text(markdown, encoding="utf-8")
-    print(format_table(payload))
+    print(format_table(payload, floor=floor))
     print(f"\nWrote {output_dir / 'summary.md'}")
     return results
 
@@ -314,7 +337,7 @@ def run_experiment(cfg: dict[str, Any]) -> list[RunResult]:
         duration = time.perf_counter() - started
         if technique.name == "identity" and notes == "":
             baseline_metrics = metrics
-        _fill_relative_metrics(metrics, baseline_metrics)
+        _fill_relative_metrics(metrics, baseline_metrics, is_baseline=(technique.name == "identity" and notes == ""))
         result = RunResult(
             experiment=str(cfg.get("name")),
             task=task.name,
@@ -333,8 +356,9 @@ def run_experiment(cfg: dict[str, Any]) -> list[RunResult]:
 
     payload = [r.as_dict() for r in results]
     (output_dir / "summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    markdown = render_markdown(payload, str(cfg.get("name")))
+    floor = float(cfg.get("accuracy_floor", 0.95) or 0.95)
+    markdown = render_markdown(payload, str(cfg.get("name")), floor=floor)
     (output_dir / "summary.md").write_text(markdown, encoding="utf-8")
-    print(format_table(payload))
+    print(format_table(payload, floor=floor))
     print(f"\nWrote {output_dir / 'summary.md'}")
     return results

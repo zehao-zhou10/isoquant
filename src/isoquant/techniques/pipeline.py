@@ -34,11 +34,13 @@ class Pipeline(Technique):
         self.steps = resolved
         if label:
             self.name = str(label)
+        reserved = {"label", "n_steps", "step_names"}
+        extra = {key: value for key, value in params.items() if key not in reserved}
         super().__init__(
             label=label,
             n_steps=len(resolved),
             step_names=[getattr(step, "name", "step") for step in resolved],
-            **params,
+            **extra,
         )
         self.step_reports: list[dict[str, Any]] = []
 

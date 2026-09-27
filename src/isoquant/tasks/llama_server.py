@@ -1,18 +1,13 @@
 from __future__ import annotations
 
-import math
 import time
 import urllib.error
 from typing import Any
 
 import torch.nn as nn
 
-from isoquant.backend.llama_client import (
-    chat_completion,
-    completion_logprobs,
-    find_model,
-    mean_logprob,
-)
+from isoquant.backend.llama_client import chat_completion, find_model
+from isoquant.mcqa import evaluate_mcqa, load_benchmark
 from isoquant.registry import register
 from isoquant.tasks.base import Task
 
@@ -42,6 +37,10 @@ class LlamaServer(Task):
         logprob_chars: int = 512,
         warmup: int = 1,
         runs: int = 3,
+        mcqa: bool = True,
+        mcqa_n: int | None = None,
+        mcqa_max_tokens: int = 32,
+        mcqa_temperature: float = 0.0,
     ) -> None:
         super().__init__(
             base_url=base_url,
@@ -57,6 +56,10 @@ class LlamaServer(Task):
         self.logprob_chars = logprob_chars
         self.warmup = warmup
         self.runs = runs
+        self.mcqa = mcqa
+        self.mcqa_n = mcqa_n
+        self.mcqa_max_tokens = mcqa_max_tokens
+        self.mcqa_temperature = mcqa_temperature
 
     def build_model(self) -> nn.Module:
         raise NotImplementedError("llama_server does not load local PyTorch models")
@@ -76,20 +79,31 @@ class LlamaServer(Task):
     def evaluate(self, model: nn.Module, device: str) -> dict[str, float]:
         raise NotImplementedError("use evaluate_model_id() for llama_server")
 
-    def evaluate_model_id(self, model_id: str) -> dict[str, float]:
-        logprobs: list[float] = []
+    def evaluate_model_id(self, model_id: str) -> dict[str, Any]:
+        quality: dict[str, Any] = {}
+        if self.mcqa:
+            questions = load_benchmark()
+            if self.mcqa_n:
+                questions = questions[: self.mcqa_n]
+            try:
+                quality = evaluate_mcqa(
+                    self.base_url,
+                    model_id,
+                    questions=questions,
+                    max_tokens=self.mcqa_max_tokens,
+                    temperature=self.mcqa_temperature,
+                )
+            except (urllib.error.URLError, TimeoutError) as exc:
+                quality = {
+                    "accuracy": None,
+                    "n": 0,
+                    "correct": 0,
+                    "per_domain": {},
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+
         decode_tps: list[float] = []
         latencies: list[float] = []
-
-        logprob_text = ("word " * (self.logprob_chars // 5)).strip()
-        try:
-            lp_resp = completion_logprobs(self.base_url, model_id, logprob_text)
-            value = mean_logprob(lp_resp)
-            if value is not None:
-                logprobs.append(value)
-        except (urllib.error.URLError, TimeoutError, KeyError, ValueError):
-            pass
-
         total_runs = self.warmup + self.runs
         for i in range(total_runs):
             prompt = self.eval_prompts[i % len(self.eval_prompts)]
@@ -100,6 +114,7 @@ class LlamaServer(Task):
                     model_id,
                     prompt,
                     max_tokens=self.max_tokens,
+                    chat_template_kwargs={"enable_thinking": False},
                 )
             except (urllib.error.URLError, TimeoutError) as exc:
                 raise RuntimeError(f"chat failed for {model_id}: {exc}") from exc
@@ -115,20 +130,23 @@ class LlamaServer(Task):
             if completion_tokens > 0 and elapsed_ms > 0:
                 decode_tps.append(completion_tokens / (elapsed_ms / 1000.0))
 
-        mean_lp = sum(logprobs) / len(logprobs) if logprobs else None
-        perplexity = math.exp(-mean_lp) if mean_lp is not None else None
-        quality_score = math.exp(mean_lp) if mean_lp is not None else None
-        if quality_score is None and decode_tps:
-            quality_score = sum(decode_tps) / len(decode_tps) / 100.0
-
+        accuracy = quality.get("accuracy")
         meta = self.model_meta(model_id)
         size_bytes = int(meta.get("size") or 0)
         return {
-            "perplexity": perplexity,
-            "quality_score": quality_score,
-            "mean_logprob": mean_lp,
+            "perplexity": None,
+            "quality_score": accuracy,
+            "accuracy": accuracy,
+            "accuracy_cc": quality.get("accuracy_cc"),
+            "kappa": quality.get("kappa"),
+            "letter_gold": quality.get("letter_gold") or {},
+            "letter_pred": quality.get("letter_pred") or {},
+            "mcqa_n": quality.get("n"),
+            "mcqa_correct": quality.get("correct"),
+            "mcqa_per_domain": quality.get("per_domain") or {},
+            "mcqa_samples": quality.get("samples") or [],
             "latency_ms_p50": _percentile(latencies, 50),
-            "throughput_samples_s": sum(decode_tps) / len(decode_tps) if decode_tps else None,
+            "throughput_samples_s": (sum(decode_tps) / len(decode_tps)) if decode_tps else None,
             "model_size_bytes": size_bytes,
             "n_params": int(meta.get("n_params") or 0),
         }

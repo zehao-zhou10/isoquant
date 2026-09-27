@@ -3,8 +3,31 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from isoquant.techniques.lowrank_denoise import LowRankDenoise, decide_cut
+from isoquant.techniques.lowrank_denoise import (
+    LowRankDenoise,
+    decide_cut,
+    select_directions,
+    weighted_singular_energies,
+)
 from isoquant.types import EvalContext
+
+
+def _diag_layer() -> nn.Linear:
+    layer = nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        layer.weight.copy_(torch.diag(torch.tensor([10.0, 1.0])))
+    return layer
+
+
+class _Single(nn.Module):
+    """A real forward pass so the activation path can capture the Linear's input."""
+
+    def __init__(self, layer: nn.Linear) -> None:
+        super().__init__()
+        self.linear = layer
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x)
 
 
 def _ctx() -> EvalContext:
@@ -252,3 +275,69 @@ def test_overfit_mode_requires_inputs():
         assert "train_inputs" in str(exc)
     else:
         raise AssertionError("expected lowrank_denoise overfit mode to raise without inputs")
+
+
+def test_weighted_energies_reduces_to_energy_when_isotropic():
+    s = torch.tensor([3.0, 2.0, 1.0])
+    w = weighted_singular_energies(s, torch.eye(3), torch.eye(3))
+    assert torch.allclose(w, s**2)
+
+
+def test_weighted_energies_reweights_by_activation():
+    # v_0 = e1 (large s), v_1 = e2 (small s). Activations only excite e2.
+    s = torch.tensor([10.0, 1.0])
+    c_x = torch.tensor([[0.0, 0.0], [0.0, 1.0]])
+    w = weighted_singular_energies(s, torch.eye(2), c_x)
+    assert w[0] == 0.0  # large-s direction never activated -> zero weight
+    assert w[1] == 1.0  # small-s direction fully activated
+    assert w[1] > w[0]
+
+
+def test_select_directions_picks_top_energy():
+    energies = torch.tensor([0.5, 0.3, 0.15, 0.05])
+    assert sorted(select_directions(energies, energy=0.9)) == [0, 1, 2]  # 0.5+0.3+0.15 >= 0.9
+    assert sorted(select_directions(energies, relative_floor=0.2)) == [0, 1, 2]  # >= 0.1
+    # max_rank_frac caps the count to the highest-energy ones (budget keeps all 4, cap=2).
+    assert sorted(select_directions(energies, energy=0.999, max_rank_frac=0.5)) == [0, 1]
+
+
+def test_activation_aware_keeps_activated_direction_over_energy():
+    # W = diag(10, 1): direction 0 is large (s=10), direction 1 is small (s=1).
+    # Activations are pure e2, so only direction 1 is ever used.
+    x = torch.tensor([[0.0, 1.0], [0.0, 1.0]])
+    ctx = EvalContext(device="cpu", seed=0, example_inputs={"x": x})
+
+    energy_step = LowRankDenoise(energy=0.99)
+    energy_step.apply(_Single(_diag_layer()), ctx)
+    energy_kept = energy_step.report[0]["kept_directions"]
+
+    act_step = LowRankDenoise(energy=0.99, activation_aware=True)
+    act_step.apply(_Single(_diag_layer()), ctx)
+    act_kept = act_step.report[0]["kept_directions"]
+    assert act_step.report[0]["rank_basis"] == "activation"
+    assert "weighted_energy_retained" in act_step.report[0]
+
+    # Energy keeps the large-s direction (0); activation-aware keeps the activated one (1).
+    assert energy_kept == [0]
+    assert act_kept == [1]
+
+
+def test_activation_aware_requires_example_inputs():
+    model = _Single(_diag_layer())
+    ctx = EvalContext(device="cpu", seed=0)  # no example_inputs
+    step = LowRankDenoise(energy=0.99, activation_aware=True)
+    try:
+        step.apply(model, ctx)
+    except RuntimeError as exc:
+        assert "example_inputs" in str(exc)
+    else:
+        raise AssertionError("expected activation_aware to raise without example_inputs")
+
+
+def test_activation_aware_excludes_overfit_mode():
+    try:
+        LowRankDenoise(energy=0.99, activation_aware=True, overfit_ratio_min=2.0)
+    except ValueError as exc:
+        assert "mutually exclusive" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for activation_aware + overfit_ratio_min")

@@ -25,6 +25,7 @@ data/
 *.pt
 *.pth
 !src/llmshrink/assets/
+!src/isoquant/assets/
 
 # OS / editor
 .DS_Store

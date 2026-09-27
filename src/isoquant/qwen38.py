@@ -12,27 +12,14 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn.functional as F
 
-N_LAYERS = 64
-HIDDEN = 5120
-VOCAB = 248_320
-FULL_ATTENTION_INTERVAL = 4
 N_GDN_LAYERS = 48
 N_FULL_LAYERS = 16
-GDN_QK_HEADS = 16
 GDN_V_HEADS = 48
 GDN_HEAD_DIM = 128
-CONV_KERNEL = 4
-FULL_Q_HEADS = 24
 FULL_KV_HEADS = 4
 FULL_HEAD_DIM = 256
-ROPE_DIM = 64
-PARTIAL_ROTARY_FACTOR = 0.25
 ROPE_THETA = 10_000_000.0
-MROPE_SECTION = (11, 11, 10)  # complex pairs: time, height, width (sums to 32 = ROPE_DIM / 2)
-FFN_INTERMEDIATE = 17_408
-CONTEXT = 262_144
 STATE_DTYPE_BYTES = 4  # recurrent accumulator is float32
 
 # Small projections and the depthwise conv. Rounding these changes the
@@ -98,10 +85,6 @@ def kv_bytes_per_token(dtype_bytes: int = 2) -> int:
     return N_FULL_LAYERS * 2 * FULL_KV_HEADS * FULL_HEAD_DIM * dtype_bytes
 
 
-def l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
-    return x / x.norm(dim=dim, keepdim=True).clamp_min(eps)
-
-
 def causal_conv_step(
     history: torch.Tensor,
     x: torch.Tensor,
@@ -140,10 +123,6 @@ def gated_delta_update(
     updated = decayed + torch.einsum("bhv,bhk->bhvk", delta, k)
     out = torch.einsum("bhvk,bhk->bhv", updated, q)
     return updated, out
-
-
-def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    return F.silu(gate) * up
 
 
 def partial_rope(

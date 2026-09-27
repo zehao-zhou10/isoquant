@@ -1,0 +1,49 @@
+# Real same-arch testbed: Qwen 3.5 0.8B (qwen3_5 Gated-DeltaNet hybrid), run in-process on CPU.
+#
+# Unlike tiny-hybrid (untrained stand-in), this is a real Qwen 3.5 causal LM from the same
+# family as the 27B. classify_tensor/bits_for route the genuine in_proj_a/b (recurrence),
+# in_proj_z (output gate) and lm_head to int8, and the rest to int4. The perplexity numbers
+# are a genuine before/after of each quantization method.
+name: qwen35-08b
+seed: 7
+device: cpu
+output_dir: results
+skip_train: true
+batch_size: 4
+accuracy_floor: 0.90
+
+task:
+  name: real_qwen
+  model_name: Qwen/Qwen3.5-0.8B
+  dtype: float32
+  seq_len: 256
+
+techniques:
+  # The existing flagship: int4 + Hadamard incoherence, recurrence/lm_head at int8.
+  - name: hybrid_q4
+    incoherence: hadamard
+    hadamard_block: 128
+    protect_output_gate: true
+
+  # Per-group GPTQ: domain-aware bits + incoherence.
+  - name: quantize_gptq
+    bits: 4
+    group_size: 128
+    hadamard_block: 128
+    protect_output_gate: true
+
+  # SVDQuant: low-rank + per-group residual, domain-aware bits + incoherence.
+  - name: svdquant
+    bits: 4
+    group_size: 128
+    rank: 16
+    hadamard_block: 128
+    protect_output_gate: true
+
+  # Codebook VQ: domain-aware skip + incoherence.
+  - name: quantize_vq
+    sub_size: 4
+    codebook_size: 256
+    iters: 8
+    hadamard_block: 128
+    protect_output_gate: true

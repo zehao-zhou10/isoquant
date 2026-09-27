@@ -59,6 +59,19 @@ def _dtype_bytes(dtype: torch.dtype, quantized: bool) -> int:
     return 4
 
 
+def _is_compact_linear(module: nn.Module) -> bool:
+    """Int4/int8 (IntLinear) and low-rank (LowRankLinear) linears.
+
+    They expose a full-precision ``reconstructed_weight`` and keep ``in_features``/
+    ``out_features``; a plain ``nn.Linear`` has the latter two but not the former.
+    """
+    return (
+        hasattr(module, "reconstructed_weight")
+        and hasattr(module, "in_features")
+        and hasattr(module, "out_features")
+    )
+
+
 def measure_size(model: nn.Module) -> dict[str, Any]:
     """Parameter counts, sparsity, and byte estimates independent of file format."""
     num_params = 0
@@ -68,7 +81,33 @@ def measure_size(model: nn.Module) -> dict[str, Any]:
     actual_weight_bytes = 0
     saw_quant = False
 
-    for name, tensor in _walk_tensors(model.state_dict()):
+    state_dict = model.state_dict()
+
+    # Compact linears store weights int4-packed (two nibbles per byte) plus per-row
+    # scales. Count the logical weights they represent and their real substrate
+    # bytes, and skip their raw buffers in the generic walk below.
+    compact_keys: set[str] = set()
+    for path, module in model.named_modules():
+        if not _is_compact_linear(module):
+            continue
+        prefix = f"{path}." if path else ""
+        compact_keys.update(key for key in state_dict if not prefix or key.startswith(prefix))
+        with torch.no_grad():
+            weight = module.reconstructed_weight().detach().float()
+        count = int(weight.numel())
+        nonzero = int(torch.count_nonzero(weight).item())
+        num_params += count
+        num_nonzero += nonzero
+        dense_fp32_bytes += count * 4
+        for tensor in module.state_dict().values():
+            stored = int(tensor.numel()) * int(tensor.element_size())
+            actual_weight_bytes += stored
+            quantized_weight_bytes += stored
+        saw_quant = True
+
+    for name, tensor in _walk_tensors(state_dict):
+        if name in compact_keys:
+            continue
         if not _is_weight_tensor(name, tensor):
             continue
         numel, nonzero = _numel_and_nonzero(tensor)

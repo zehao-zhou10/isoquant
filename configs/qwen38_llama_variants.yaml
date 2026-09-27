@@ -1,6 +1,7 @@
 name: qwen38-variant-frontier
 seed: 42
 output_dir: results
+accuracy_floor: 0.95   # a candidate must retain >= this fraction of the reference's accuracy
 
 task:
   name: llama_server

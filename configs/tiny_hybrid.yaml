@@ -1,0 +1,46 @@
+# CPU-feasible end-to-end loop on a tiny Qwen-hybrid stand-in (see tasks/tiny_hybrid.py).
+#
+# Runs the real run_experiment path — build, deepcopy, transform, score perplexity / size /
+# latency / KL, write JSON + markdown — without a GPU or a multi-gigabyte checkpoint.
+# Quality numbers are not meaningful (untrained weights); the point is that the
+# compress-and-score loop exercises the domain-aware and incoherent techniques cleanly.
+name: tiny-hybrid
+seed: 7
+device: cpu
+output_dir: results
+skip_train: true
+batch_size: 8
+
+task:
+  name: tiny_hybrid
+  vocab_size: 32
+  hidden: 32
+  seq_len: 64
+  n_tokens: 512
+  seed: 7
+
+techniques:
+  # The existing flagship: int4 + Hadamard incoherence, recurrence/lm_head at int8.
+  - name: hybrid_q4
+    incoherence: hadamard
+    hadamard_block: 128
+
+  # Upgraded per-group GPTQ: domain-aware bits + incoherence.
+  - name: quantize_gptq
+    bits: 4
+    group_size: 8
+    hadamard_block: 16
+
+  # Upgraded SVDQuant: low-rank + per-group residual, domain-aware bits + incoherence.
+  - name: svdquant
+    bits: 4
+    group_size: 8
+    rank: 4
+    hadamard_block: 16
+
+  # Upgraded codebook VQ: domain-aware skip + incoherence (sub-4-bit rate).
+  - name: quantize_vq
+    sub_size: 4
+    codebook_size: 64
+    iters: 12
+    hadamard_block: 16

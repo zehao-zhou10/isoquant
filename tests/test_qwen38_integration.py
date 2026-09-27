@@ -21,5 +21,5 @@ def test_qwen38_llama_frontier():
     except (urllib.error.URLError, ConnectionError, RuntimeError) as exc:
         pytest.skip(f"llama-server unavailable: {exc}")
     names = [r.technique for r in results]
-    assert names[0] == cfg["task"]["original_model"]
+    assert names[0] == cfg["task"]["reference_model"]
     assert "Qwen 3.8 27B" in names

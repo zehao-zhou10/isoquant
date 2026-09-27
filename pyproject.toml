@@ -25,8 +25,9 @@ dependencies = [
 [project.optional-dependencies]
 bnb = ["bitsandbytes>=0.43.0"]
 ao = ["torchao>=0.7.0"]
+eval = ["lm-eval>=0.4.0"]
 dev = ["pytest>=8.0.0"]
-all = ["isoquant[bnb,ao,dev]"]
+all = ["isoquant[bnb,ao,dev,eval]"]
 
 [project.scripts]
 isoquant = "isoquant.cli:main"

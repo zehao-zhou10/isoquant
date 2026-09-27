@@ -16,6 +16,8 @@ class LlamaModel(Technique):
     """
 
     name = "llama_model"
+    # Selects a served model; it performs no transform, so nothing may run after it.
+    terminal = True
 
     def __init__(self, model: str, role: str = "candidate") -> None:
         super().__init__(model=model, role=role)
@@ -25,6 +27,3 @@ class LlamaModel(Technique):
     def apply(self, model: nn.Module, ctx: EvalContext) -> nn.Module:
         del ctx
         return model
-
-    def describe(self) -> dict:
-        return {"name": self.name, "model": self.model_id, "role": self.role}
