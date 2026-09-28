@@ -309,6 +309,22 @@ def _specs(protect_recurrent: bool, protect_output_gate: bool, vq_iters: int = 4
             "name": "quantize_awq", "bits": 4, "group_size": 128, "alpha": 0.7,
             "protect_recurrent": pr, "protect_output_gate": pog,
         },
+        # AQLM: additive vector quantization, 2 bits/weight on non-recurrent linears.
+        "quantize_aqlm": {
+            "name": "quantize_aqlm", "sub_size": 8, "n_codebooks": 2, "codebook_size": 256,
+            "iters": vq_iters, "hadamard_block": 128,
+            "protect_recurrent": pr, "protect_output_gate": pog,
+        },
+        # AWQ + GPTQ error compensation (the fix for the sub-4-bit AWQ anomaly).
+        "quantize_awq2": {
+            "name": "quantize_awq2", "bits": 4, "group_size": 128, "alpha": 0.7,
+            "protect_recurrent": pr, "protect_output_gate": pog,
+        },
+        # SpinQuant: learned per-layer rotations + GPTQ (weight-only; never worse than GPTQ).
+        "quantize_spinquant": {
+            "name": "quantize_spinquant", "bits": 4, "group_size": 128, "block": 64,
+            "iters": 2, "inner": 16, "lr": 0.01, "protect_recurrent": pr, "protect_output_gate": pog,
+        },
         # Official GGUF references (dequantized in-process, scored by the same GPU eval).
         "gguf_q8_0": {
             "name": "gguf_load",
@@ -345,6 +361,28 @@ def _fmt(x: float | None, nd: int = 4) -> str:
     return "n/a" if x is None else f"{x:.{nd}f}"
 
 
+def _save_results(out: Path, model: str, meta: dict, rows: list) -> None:
+    """Persist the run to <out>.json (data) and <out>.md (readable table)."""
+    json_path = out.with_suffix(".json")
+    md_path = out.with_suffix(".md")
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps({"model": model, "eval": meta, "results": rows}, indent=2), encoding="utf-8")
+    lines = [f"# {model} — quantization results", ""]
+    lines.append(
+        f"ppl: `{meta['ppl_corpus']}` ({meta['ppl_chars']:,} chars, block {meta['ppl_block']}) · "
+        f"MMLU: {meta['mmlu_questions']} q · device `{meta['device']}` · "
+        f"protect_recurrent={meta['protect_recurrent']} protect_output_gate={meta['protect_output_gate']}\n"
+    )
+    lines.append("| Candidate | Technique | Size (MB) | ppl | MMLU | MMLU acc |")
+    lines.append("|---|---|---:|---:|---:|---:|")
+    for r in rows:
+        mmlu = f"{r['mmlu_correct']}/{r['mmlu_n']}" if r["mmlu_n"] else "skipped"
+        acc = f"{r['mmlu_acc'] * 100:.2f}%" if r["mmlu_acc"] is not None else "n/a"
+        lines.append(f"| {r['candidate']} | {r['technique']} | {r['size_mb']} | {r['ppl']:.3f} | {mmlu} | {acc} |")
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"[eval] saved -> {json_path.name}, {md_path.name}")
+
+
 def run_evaluate(args) -> int:
     device = args.device
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -363,6 +401,9 @@ def run_evaluate(args) -> int:
         "svdquant": "after: svdquant",
         "quantize_vq": "after: vq",
         "quantize_awq": "after: awq",
+        "quantize_awq2": "after: awq+ (awq + gptq comp.)",
+        "quantize_aqlm": "after: aqlm vq",
+        "quantize_spinquant": "after: spinquant",
         "gguf_q8_0": "ref: Q8_0 (official GGUF)",
         "gguf_bf16": "ref: BF16 (official GGUF)",
     }
@@ -420,6 +461,7 @@ def run_evaluate(args) -> int:
             ppl_text, ppl_source = _load_ppl_text(args)
             print(f"[eval] ppl corpus: {ppl_source}  ({len(ppl_text)} chars, cap={args.ppl_tokens or 'full'}, block={args.ppl_block})")
             cache_dir = Path(args.cache_dir)
+            rows = []
             for cand in candidates:
                 print(f"[eval] === {cand.label} ({cand.spec['name'] if cand.spec else 'bf16 baseline'}) ===")
                 cache_path = (
@@ -451,9 +493,30 @@ def run_evaluate(args) -> int:
                     print(f"[eval]   size={size['state_dict_bytes']/1e6:.0f} MB  ppl={ppl:.3f}  mmlu={_fmt(mmlu['accuracy'])} ({mmlu['correct']}/{mmlu['n']})")
                 else:
                     print(f"[eval]   size={size['state_dict_bytes']/1e6:.0f} MB  ppl={ppl:.3f}  mmlu=skipped")
+                rows.append({
+                    "candidate": cand.label,
+                    "technique": cand.spec["name"] if cand.spec else "bf16 baseline",
+                    "size_mb": round(size["state_dict_bytes"] / 1e6),
+                    "ppl": round(ppl, 3),
+                    "mmlu_correct": mmlu["correct"] if mmlu else None,
+                    "mmlu_n": mmlu["n"] if mmlu else None,
+                    "mmlu_acc": round(mmlu["accuracy"], 4) if mmlu else None,
+                })
                 del model
                 if device.startswith("cuda"):
                     torch.cuda.empty_cache()
+            if rows and args.out:
+                meta = {
+                    "ppl_corpus": ppl_source,
+                    "ppl_chars": len(ppl_text),
+                    "ppl_block": args.ppl_block,
+                    "mmlu_questions": len(questions),
+                    "device": device,
+                    "protect_recurrent": args.protect_recurrent,
+                    "protect_output_gate": args.protect_output_gate,
+                    "vq_sub_size": args.vq_sub_size,
+                }
+                _save_results(Path(args.out), args.model, meta, rows)
     finally:
         # 3) always restore the reference model we stopped
         if stopped:
