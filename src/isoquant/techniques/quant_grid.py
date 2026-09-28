@@ -128,6 +128,44 @@ def capture_linear_inputs(model: nn.Module, example_inputs: dict[str, Any]) -> d
     return captured
 
 
+def transform_budget_check(model: nn.Module, safety_gb: float = 0.5, peak_factor: float = 1.5) -> str:
+    """Estimate the peak VRAM a per-layer transform needs and verify it fits *before* transforming.
+
+    The transform is already layer-by-layer; the peak is one big layer. ``est_peak`` is the whole
+    (bf16) model plus ``peak_factor`` x that layer's float32 working set — ``peak_factor`` encodes
+    how many full-size working tensors the technique holds at once (GPTQ/AQLM ~1.5: one float
+    working buffer; AWQ+ ~2.5: scaled copy + float; SpinQuant ~5: ``w`` + ``W R`` + the dequant
+    ``M``). Returns a human-readable message; raises RuntimeError if the estimate exceeds
+    ``free_VRAM - safety_gb`` (fail fast, before any layer is transformed). Skips on CPU.
+    """
+    if not torch.cuda.is_available():
+        return "transform budget: no CUDA, skipping check"
+    dev = next((p.device for p in model.parameters() if p.is_cuda), None)
+    if dev is None:
+        return "transform budget: model on CPU, no VRAM budget"
+    free_mb = torch.cuda.mem_get_info(dev.index or 0)[1] / 1e6
+    model_mb = sum(p.numel() * p.element_size() for p in model.parameters()) / 1e6
+    params = [m.in_features * m.out_features for m in model.modules() if isinstance(m, nn.Linear)]
+    if not params:
+        return "transform budget: no nn.Linear layers"
+    max_params = max(params)
+    max_float = max_params * 4 / 1e6
+    est_peak = model_mb + max_float * peak_factor
+    budget = free_mb - safety_gb * 1e3
+    if est_peak > budget:
+        raise RuntimeError(
+            f"transform budget: est peak {est_peak/1e3:.2f} GB exceeds budget {budget/1e3:.2f} GB "
+            f"(free {free_mb/1e3:.2f} GB - safety {safety_gb} GB); model {model_mb/1e3:.2f} GB, "
+            f"largest layer {max_params/1e6:.2f}M params. Free up ~{(est_peak - budget)/1e3:.2f} GB "
+            f"(stop the other model) or lower --transform-safety-gb."
+        )
+    return (
+        f"transform budget: free {free_mb/1e3:.2f} GB, model {model_mb/1e3:.2f} GB, "
+        f"largest layer {max_params/1e6:.2f}M -> est peak {est_peak/1e3:.2f} GB "
+        f"vs budget {budget/1e3:.2f} GB (free - {safety_gb} GB) -> fits"
+    )
+
+
 class IntLinear(nn.Module):
     """Drop-in for ``nn.Linear`` with a stored int grid.
 

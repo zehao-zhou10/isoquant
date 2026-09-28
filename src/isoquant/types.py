@@ -21,6 +21,8 @@ class EvalContext:
     calibration_batches: int = 8
     model_name: str | None = None
     trust_remote_code: bool = False
+    # VRAM safety margin for the fresh per-layer transform budget check (GB).
+    transform_safety_gb: float = 0.5
 
 
 @dataclass

@@ -343,12 +343,12 @@ def _load_base(model_name: str, device: str) -> torch.nn.Module:
     return Qwen3_5ForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16).to(device).eval()
 
 
-def _make_ctx(tokenizer, model_name: str, device: str, seed: int, seq_len: int = 256, batch: int = 4) -> EvalContext:
+def _make_ctx(tokenizer, model_name: str, device: str, seed: int, seq_len: int = 256, batch: int = 4, transform_safety_gb: float = 0.5) -> EvalContext:
     ids = tokenizer(_CALIB_TEXT, add_special_tokens=False).input_ids[:seq_len]
     example = {"input_ids": torch.stack([torch.tensor(ids)] * batch).to(device)}
     return EvalContext(
         device=device, seed=seed, batch_size=batch, example_inputs=example,
-        model_name=model_name, trust_remote_code=False,
+        model_name=model_name, trust_remote_code=False, transform_safety_gb=transform_safety_gb,
     )
 
 
@@ -474,7 +474,7 @@ def run_evaluate(args) -> int:
                 else:
                     model = _load_base(args.model, device)
                     if cand.spec is not None:
-                        ctx = _make_ctx(tokenizer, args.model, device, args.seed)
+                        ctx = _make_ctx(tokenizer, args.model, device, args.seed, transform_safety_gb=args.transform_safety_gb)
                         model = instantiate_technique(cand.spec).apply(model, ctx)
                     if cache_path is not None:
                         cache_dir.mkdir(parents=True, exist_ok=True)

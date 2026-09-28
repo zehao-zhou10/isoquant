@@ -10,6 +10,7 @@ from isoquant.techniques.quant_grid import (
     AWQLinear,
     capture_linear_inputs,
     set_submodule,
+    transform_budget_check,
 )
 from isoquant.techniques.quantize_awq import awq_channel_scale
 from isoquant.techniques.quantize_gptq import gptq_group
@@ -111,6 +112,8 @@ class QuantizeAWQPlus(Technique):
         if not example:
             raise RuntimeError("quantize_awq2 needs ctx.example_inputs (calibration batch)")
         captured = capture_linear_inputs(model, example)
+        print(f"[quantize_awq2] {transform_budget_check(model, ctx.transform_safety_gb, peak_factor=2.5)}")
+        named.sort(key=lambda t: t[1].in_features * t[1].out_features)  # big layers last: shrinks model_resident at the peak
         for name, module in named:
             x = captured.get(name)
             if x is None:

@@ -14,6 +14,7 @@ from isoquant.techniques.quant_grid import (
     fitting_hadamard_block,
     pack_int4,
     set_submodule,
+    transform_budget_check,
 )
 from isoquant.techniques.quantize_gptq import gptq_group
 from isoquant.types import EvalContext
@@ -276,6 +277,8 @@ class QuantizeSpinQuant(Technique):
         if not example:
             raise RuntimeError("quantize_spinquant needs ctx.example_inputs (calibration batch)")
         captured = capture_linear_inputs(model, example)
+        print(f"[quantize_spinquant] {transform_budget_check(model, ctx.transform_safety_gb, peak_factor=5.0)}")
+        named.sort(key=lambda t: t[1].in_features * t[1].out_features)  # big layers last: shrinks model_resident at the peak
         for name, module in named:
             x = captured.get(name)
             if x is None:

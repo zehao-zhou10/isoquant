@@ -13,6 +13,7 @@ from isoquant.techniques.quant_grid import (
     fitting_hadamard_block,
     pack_int4,
     set_submodule,
+    transform_budget_check,
 )
 from isoquant.types import EvalContext
 
@@ -60,14 +61,18 @@ def gptq_group(
     """
     qmax = _qmax(bits)
     out, in_ = weight.shape
-    w = weight.detach().float()
+    # Single private float32 working buffer. bf16 -> float32 is a copy (safe to mutate); an
+    # already-float32 weight is aliased and mutated in place (callers pass a buffer they
+    # won't keep). This avoids the old `w = weight.float()` + `w = w.clone()` double copy.
+    w = weight.detach()
+    if w.dtype != torch.float32:
+        w = w.float()
     x = x.reshape(-1, in_).float()
     if hadamard_block:
         w = block_hadamard(w, hadamard_block)
         x = block_hadamard(x, hadamard_block)
     scales = group_scales(w, bits, group_size)
     group_of = torch.arange(in_) // group_size
-    w = w.clone()
     h = 2.0 * (x.t() @ x)
     damp = damp_frac * float(torch.diag(h).mean())
     hinv = torch.linalg.inv(h + damp * torch.eye(in_, dtype=h.dtype, device=h.device))
@@ -172,6 +177,8 @@ class QuantizeGPTQ(Technique):
         if not example:
             raise RuntimeError("quantize_gptq needs ctx.example_inputs (a calibration batch) to build the Hessian")
         captured = capture_linear_inputs(model, example)
+        print(f"[quantize_gptq] {transform_budget_check(model, ctx.transform_safety_gb)}")
+        named.sort(key=lambda t: t[1].in_features * t[1].out_features)  # big layers last: shrinks model_resident at the peak
         for name, module in named:
             x = captured.get(name)
             if x is None:

@@ -51,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     ev_p.add_argument("--ppl-only", action="store_true", help="skip MMLU, run perplexity only (fast)")
     ev_p.add_argument("--mmlu-subset", type=int, default=None, help="only run the first N MMLU questions")
     ev_p.add_argument("--no-cache", action="store_true", help="do not load or save transform checkpoints (always re-transform)")
+    ev_p.add_argument("--transform-safety-gb", type=float, default=0.5, help="VRAM safety margin for the fresh per-layer transform budget check (default 0.5 GB)")
     ev_p.add_argument("--cache-dir", default="results/evaluate/cache", help="directory for cached transformed models")
     ev_p.add_argument("--out", default="results/evaluate/results", help="write results to <out>.json and <out>.md (pass empty string to disable)")
     ev_p.add_argument("--ppl-text", default=None, help="Path to perplexity reference text (overrides --ppl-corpus)")

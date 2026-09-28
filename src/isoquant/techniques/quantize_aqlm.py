@@ -8,7 +8,7 @@ import torch.nn as nn
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
 from isoquant.techniques.protect_gates import bits_for
-from isoquant.techniques.quant_grid import block_hadamard, fitting_hadamard_block, set_submodule
+from isoquant.techniques.quant_grid import block_hadamard, fitting_hadamard_block, set_submodule, transform_budget_check
 from isoquant.types import EvalContext
 
 
@@ -294,6 +294,8 @@ class QuantizeAQLM(Technique):
             from isoquant.techniques.quant_grid import capture_linear_inputs
 
             captured = capture_linear_inputs(model, example)
+        print(f"[quantize_aqlm] {transform_budget_check(model, ctx.transform_safety_gb)}")
+        named.sort(key=lambda t: t[1].in_features * t[1].out_features)  # big layers last: shrinks model_resident at the peak
         for name, module in named:
             if bits_for(name, self.protect_output_gate, self.protect_recurrent) == 8:
                 continue
