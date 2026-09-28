@@ -1,15 +1,15 @@
 # Isoquant
 
-Research harness for LLM transformations that **raise intelligence density** — intelligence per unit substrate (PrismML-style), not just "intelligence per dollar."
+Research harness for LLM transformations that **push the intelligence/size frontier** outward — intelligence per unit substrate (PrismML-style), not just "intelligence per dollar."
 
-The goal is to push the **intelligence-density frontier** outward. A transformation wins by raising density, which it can do in two ways (or both):
+The goal is to move the **Pareto frontier** (accuracy vs size) outward. A transformation wins by being smarter for less (or equal) substrate, which it can do in two ways (or both):
 
 | Class | What it does | Examples |
 | --- | --- | --- |
 | **Compressive** | Shrink substrate at ~constant intelligence | quantize (Q4 / K-quant), prune, low-rank (SVD) |
 | **Improving / editing** | Raise intelligence at ~constant substrate | weight surgery, targeted layer/head replacement, denoising |
 
-Both are first-class. The harness scores whatever you produce against the reference point and reports **`density`** as the headline number.
+Both are first-class. The harness scores whatever you produce against the reference point; the headline artifact is the **Pareto front** (size vs accuracy) among candidates that clear the accuracy floor.
 
 ## The model
 
@@ -19,7 +19,7 @@ Both are first-class. The harness scores whatever you produce against the refere
 - **GQA** full attention (24 Q / 4 KV heads), **RoPE** with partial rotary + mRope, **SwiGLU** MLPs, **RMSNorm** (pre-norm), vocab 248,320, 262K context.
 - Linear-attention layers keep a **float32 recurrent state** (not a KV cache) — it's a live accumulator, so rounding it drifts over long sequences. Both quantization *and* editing must treat it as state, not a static weight.
 
-This is the opening: Q4_K_M was designed around *softmax* KV caches, so a transform that handles the SSM state carefully has room to beat it on density.
+This is the opening: Q4_K_M was designed around *softmax* KV caches, so a transform that handles the SSM state carefully has room to beat it on the size/accuracy frontier.
 
 ## Workflow
 
@@ -29,13 +29,13 @@ BF16 on disk (transform input only — never served)
     └─► Your transform (compressive AND/OR improving) ──► candidate GGUF
                                                             │
                                                             ├─► vs Q4_K_M on llama-server (reference point)
-                                                            └─► higher density than the reference?
+                                                            └─► above the reference on the Pareto front?
 ```
 
 | Asset | Role |
 | --- | --- |
 | `BF16/*.gguf` on disk | Input to your transform pipeline (read weights, write new GGUF) |
-| `Qwen 3.8 27B` (Q4_K_M) on llama-server | Chat assistant + isoquant **reference point** to beat on density |
+| `Qwen 3.8 27B` (Q4_K_M) on llama-server | Chat assistant + isoquant **reference point** to beat on the Pareto front |
 | Your candidate GGUF | What isoquant scores on llama-server |
 
 BF16 is **not** loaded into VRAM for benchmarking. Isoquant only hits llama-server for served models (Q4 reference + your candidates).
@@ -65,16 +65,15 @@ techniques:
     role: candidate
 ```
 
-`quality_ret` and `ratio` are relative to **Q4_K_M**, not BF16. **`density = quality_ret × ratio`** is the headline: a candidate can win by being smaller (`ratio` > 1), smarter (`quality_ret` > 1), or both.
+`quality_ret` and `ratio` are relative to **Q4_K_M**, not BF16. The headline is the **Pareto front** (size vs accuracy, among floor-passing candidates): a candidate wins by being smaller at equal quality (`ratio` > 1), smarter at equal size (`quality_ret` > 1), or both.
 
 ## Metrics
 
 | Question | Metric |
 | --- | --- |
-| Is the candidate smarter per byte than Q4? | **`density`** = `quality_ret × ratio` (the headline; **> 1.0 wins**) |
+| Where do the candidates sit on the size/accuracy frontier? | **Pareto front** in `summary.md` (the headline; floor-passing only) |
 | Does the candidate match Q4 quality? | `quality_ret` vs reference |
 | Is it smaller / faster than Q4? | size, tok/s, latency, `ratio` |
-| Where does it sit on the frontier? | Pareto position in `summary.md` |
 | Did the in-process transform drift? | `kl` (PyTorch path only) |
 
 ## Project layout

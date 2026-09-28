@@ -1,4 +1,4 @@
-"""Isoquant: raise LLM intelligence density via compression and/or editing."""
+"""Isoquant: push the LLM intelligence/size Pareto frontier via compression and/or editing."""
 
 from isoquant.registry import list_tasks, list_techniques, register
 from isoquant.techniques.base import Technique

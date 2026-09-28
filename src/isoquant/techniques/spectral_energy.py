@@ -30,7 +30,7 @@ class SpectralEnergy(Technique):
     """Drop only the singular tail past an energy cutoff. Shape and dtype stay put.
 
     This is the improving-class version of a low-rank edit: substrate is
-    unchanged, so density moves only if perplexity actually falls.
+    unchanged, so it only wins if perplexity actually falls.
 
     A fixed rank of 16 on a Qwen linear is not that edit. The FFN down-projection
     is 5120 by 17408; rank 16 keeps about 0.3% of the smaller dimension. Use an

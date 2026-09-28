@@ -82,23 +82,6 @@ def _find_original(results: list[dict[str, Any]]) -> dict[str, Any] | None:
     return _find_baseline(results)
 
 
-def _density(row: dict[str, Any]) -> float | None:
-    """Intelligence density vs the reference = `quality_ret × ratio`.
-
-    > 1.0 means the candidate is denser than the reference (more intelligence per
-    byte), achievable by being smaller, smarter, or both.
-    """
-    m = row.get("metrics") or {}
-    ret = m.get("accuracy_retention")
-    ratio = m.get("compression_ratio")
-    if ret is None or ratio is None:
-        return None
-    try:
-        return float(ret) * float(ratio)
-    except (TypeError, ValueError):
-        return None
-
-
 def _verdict(row: dict[str, Any], floor: float) -> str:
     """A candidate must clear the accuracy floor; size only counts among survivors."""
     if (row.get("technique_params") or {}).get("role") == "reference":
@@ -123,7 +106,6 @@ def format_table(results: list[dict[str, Any]], floor: float = 0.95) -> str:
         "verdict",
         "size_MB",
         "ratio",
-        "density",
         "lat_p50_ms",
         "tok/s",
         "kl",
@@ -145,7 +127,6 @@ def format_table(results: list[dict[str, Any]], floor: float = 0.95) -> str:
                 _verdict(row, floor),
                 _mb(size_bytes),
                 _fmt(m.get("compression_ratio"), 2),
-                _fmt(_density(row), 3),
                 _fmt(m.get("latency_ms_p50"), 1),
                 _fmt(m.get("throughput_samples_s"), 1),
                 _fmt(extra.get("kl_mean"), 4),
@@ -253,7 +234,6 @@ def render_markdown(
         "**quality_ret** — chance-corrected accuracy vs the reference (1.0 = matches); this drives the floor.",
         "**verdict** — `PASS` clears the accuracy floor; `BELOW FLOOR` is disqualified regardless of size.",
         "**size_MB** — model size; **ratio** — reference/candidate size (higher = smaller).",
-        "**density** — secondary lens: ratio of quality-per-byte vs the reference (not a pass/fail verdict).",
         "**perplexity** / **kl** — in-process proxies (lower is better), when available.",
         "",
     ]

@@ -1,7 +1,7 @@
 [project]
 name = "isoquant"
 version = "0.2.0"
-description = "Research LLM transformations (compression and/or editing) that raise intelligence density."
+description = "Research LLM transformations (compression and/or editing) that push the intelligence/size Pareto frontier."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

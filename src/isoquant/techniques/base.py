@@ -11,8 +11,8 @@ from isoquant.types import EvalContext
 class Technique(ABC):
     """A transformation applied to a model, in place or returning a new one.
 
-    Two in-scope classes, both raising **intelligence density** (intelligence per
-    unit substrate, PrismML-style):
+    Two in-scope classes, both pushing the **intelligence/size Pareto frontier**
+    outward (intelligence per unit substrate, PrismML-style):
       - `compressive` — shrink substrate at ~constant intelligence (quantize, prune, low-rank).
       - `improving`   — raise intelligence at ~constant substrate (surgery, weight editing).
 

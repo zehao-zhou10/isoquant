@@ -16,7 +16,7 @@ from isoquant.runner import run_experiment
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="isoquant",
-        description="Research LLM transformations (compression and/or editing) and compare them on intelligence density.",
+        description="Research LLM transformations (compression and/or editing) and compare them on the intelligence/size Pareto frontier.",
     )
     parser.add_argument("--version", action="version", version=f"isoquant {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)

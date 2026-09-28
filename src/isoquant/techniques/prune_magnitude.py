@@ -17,7 +17,7 @@ class PruneMagnitude(Technique):
     stack does not touch. It shows up in ``sparsity`` / ``num_nonzero`` /
     ``sparse_csr_estimate_bytes`` (not dense bytes), so here it is a sparsity
     robustness probe and a precursor to structured or sparse-aware storage rather
-    than a direct density win. Convs, norms, and embeddings are left at full
+    than a direct frontier win. Convs, norms, and embeddings are left at full
     precision, consistent with the other techniques.
     """
 
