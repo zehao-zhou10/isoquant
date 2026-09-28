@@ -9,7 +9,7 @@ import torch.nn as nn
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
 from isoquant.techniques.quant_grid import capture_linear_inputs
-from isoquant.techniques.spectral_energy import rank_for_energy
+from isoquant.techniques.trunc_svd import randomized_svd, truncated_svd_or_full
 from isoquant.types import EvalContext
 
 
@@ -43,22 +43,19 @@ def _split_inputs(inputs: dict[str, Any], first: bool = True) -> dict[str, Any]:
     return out
 
 
-def _rel_tail(x: torch.Tensor, u: torch.Tensor, s: torch.Tensor, vh: torch.Tensor, kept: list[int], weight: torch.Tensor) -> float:
+def _rel_tail(x: torch.Tensor, weight: torch.Tensor, kept_weight: torch.Tensor) -> float:
     """Fraction of the layer's output energy on input ``x`` attributable to the tail.
 
-    With ``W = U S Vh`` and a kept direction set ``kept``, the discarded part is the
-    complement. This returns ``|| x (W - W_kept)^T ||^2 / (|| x W^T ||^2 + eps)`` in
-    [0, 1] — how much of the output this layer actually produces from its discarded
-    directions.
+    With ``W_kept`` the kept reconstruction, the discarded part is ``W - W_kept``.
+    Returns ``|| x (W - W_kept)^T ||^2 / (|| x W^T ||^2 + eps)`` in [0, 1] — how much of
+    the output this layer actually produces from its discarded directions. One matmul per
+    norm (the old factor form needed a full SVD pass per term).
     """
-    n = int(s.numel())
-    kept_set = set(kept)
-    tail_idx = [k for k in range(n) if k not in kept_set]
-    if not tail_idx:
-        return 0.0
     x = x.reshape(-1, int(weight.shape[1])).float()
-    tail = ((x @ vh[tail_idx].t()) * s[tail_idx]) @ u[:, tail_idx].t()
-    total = ((x @ vh.t()) * s) @ u.t()
+    w = weight.detach().float()
+    kept = kept_weight.detach().float()
+    total = x @ w.t()
+    tail = x @ (w - kept).t()
     return float(tail.norm() ** 2 / (total.norm() ** 2 + 1e-12))
 
 
@@ -193,6 +190,7 @@ class LowRankDenoise(Technique):
         overfit_ratio_min: float | None = None,
         max_heldout_rel_change: float | None = None,
         activation_aware: bool = False,
+        prefix: int = 64,
     ) -> None:
         super().__init__(
             energy=energy,
@@ -205,6 +203,7 @@ class LowRankDenoise(Technique):
             overfit_ratio_min=overfit_ratio_min,
             max_heldout_rel_change=max_heldout_rel_change,
             activation_aware=activation_aware,
+            prefix=prefix,
         )
         if not 0.0 < energy <= 1.0:
             raise ValueError("energy must be in (0, 1]")
@@ -216,6 +215,8 @@ class LowRankDenoise(Technique):
             raise ValueError("max_heldout_rel_change must be > 0")
         if activation_aware and overfit_ratio_min is not None:
             raise ValueError("activation_aware and overfit_ratio_min are mutually exclusive rank-selection modes")
+        if prefix < 1:
+            raise ValueError("prefix must be >= 1")
         self.energy = energy
         self.relative_floor = relative_floor
         self.min_rank = max(1, int(min_rank))
@@ -226,6 +227,7 @@ class LowRankDenoise(Technique):
         self.overfit_ratio_min = overfit_ratio_min
         self.max_heldout_rel_change = max_heldout_rel_change
         self.activation_aware = activation_aware
+        self.prefix = int(prefix)
         self.report: list[dict[str, Any]] = []
         self.summary: dict[str, Any] = {}
 
@@ -233,18 +235,6 @@ class LowRankDenoise(Technique):
         if self.scope is not None and self.scope not in name:
             return False
         return not any(token in name for token in self.exclude)
-
-    def _pick_rank(self, singular_values: torch.Tensor) -> int:
-        total = int(singular_values.numel())
-        if self.relative_floor is not None:
-            floor = self.relative_floor * float(singular_values[0])
-            rank = int((singular_values >= floor).sum())
-        else:
-            rank = rank_for_energy(singular_values, self.energy)
-        rank = max(self.min_rank, rank)
-        if self.max_rank_frac is not None:
-            rank = min(rank, max(1, round(self.max_rank_frac * total)))
-        return min(rank, total)
 
     def _resolve_overfit_splits(self, ctx: EvalContext) -> tuple[dict[str, Any], dict[str, Any]]:
         train = getattr(ctx, "train_inputs", None)
@@ -290,17 +280,21 @@ class LowRankDenoise(Technique):
             for name, module in targets:
                 original = module.weight.detach()
                 weight = original.float()
-                u, s, vh = torch.linalg.svd(weight, full_matrices=False)
-                n = int(s.numel())
+                m, in_features = original.shape
+                n_total = min(m, in_features)
                 weighted = None
 
                 if activation_aware:
                     act = act_captured.get(name)
                     if act is None:
                         raise RuntimeError(f"lowrank_denoise activation_aware: no calibration input captured for {name}")
-                    in_features = int(original.shape[1])
                     x = act.reshape(-1, in_features).float()
                     c_x = (x.t() @ x) / max(int(x.shape[0]), 1)
+                    # Candidate set: top-`prefix` directions by plain energy (seeded
+                    # truncated SVD); the activation-weighted energy is computed only on
+                    # those, so the v_k^T C_x v_k term costs prefix*in^2, not in^3.
+                    u, s, vh = randomized_svd(weight, max(self.prefix, self.min_rank), seed=0)
+                    n = int(s.numel())
                     weighted = weighted_singular_energies(s, vh, c_x)
                     kept = select_directions(
                         weighted,
@@ -311,15 +305,27 @@ class LowRankDenoise(Technique):
                     )
                     rank_basis = "activation"
                 else:
-                    kept = list(range(self._pick_rank(s)))
+                    u, s, vh, rank_dec, _ = truncated_svd_or_full(
+                        weight,
+                        max(self.prefix, self.min_rank),
+                        energy=self.energy,
+                        relative_floor=self.relative_floor,
+                        min_rank=self.min_rank,
+                        seed=0,
+                    )
+                    n = int(s.numel())
+                    rank = rank_dec if rank_dec is not None else 0
+                    if self.max_rank_frac is not None:
+                        rank = min(rank, max(1, round(self.max_rank_frac * n_total)))
+                    kept = list(range(rank))
                     rank_basis = "energy"
 
                 reconstructed = (u[:, kept] * s[kept]) @ vh[kept, :]
                 kept_rank = len(kept)
-                total_energy = float((s**2).sum().item())
+                total_energy = float((weight**2).sum().item())
                 kept_energy = float((s[kept] ** 2).sum().item()) / max(total_energy, 1e-12)
                 kept_set = set(kept)
-                if kept_rank >= n:
+                if kept_rank >= n_total:
                     spectral_gap = math.inf
                     reliability = "kept-all"
                 elif rank_basis == "energy":
@@ -333,10 +339,10 @@ class LowRankDenoise(Technique):
 
                 record: dict[str, Any] = {
                     "name": name,
-                    "out_features": int(original.shape[0]),
-                    "in_features": int(original.shape[1]),
+                    "out_features": m,
+                    "in_features": in_features,
                     "kept_rank": kept_rank,
-                    "total_rank": n,
+                    "total_rank": n_total,
                     "kept_directions": sorted(kept),
                     "energy_retained": round(kept_energy, 6),
                     "rank_basis": rank_basis,
@@ -347,13 +353,13 @@ class LowRankDenoise(Technique):
                     total_w = float(weighted.sum())
                     record["weighted_energy_retained"] = round(float(weighted[kept].sum()) / max(total_w, 1e-12), 6)
 
-                if kept_rank >= n:
+                if kept_rank >= n_total:
                     self.report.append(record)
                     continue
 
                 if overfit:
                     self._apply_overfit_decision(
-                        record, name, weight, u, s, vh, kept, original, module, train_captured, hold_captured
+                        record, name, weight, reconstructed, original, module, train_captured, hold_captured
                     )
                     continue
 
@@ -361,7 +367,7 @@ class LowRankDenoise(Technique):
                     x = act_captured[name].reshape(-1, int(original.shape[1])).float()
                     # Same scale as the overfit path: fraction of output *energy* (squared),
                     # so a threshold here means the same thing as one in the overfit branch.
-                    rel_change = _rel_tail(x, u, s, vh, kept, weight)
+                    rel_change = _rel_tail(x, weight, reconstructed)
                     record["output_rel_change"] = round(rel_change, 6)
                     if rel_change > self.guard_max_rel_change:
                         # Too much output movement: this tail was signal, not noise. Revert.
@@ -381,10 +387,7 @@ class LowRankDenoise(Technique):
         record: dict[str, Any],
         name: str,
         weight: torch.Tensor,
-        u: torch.Tensor,
-        s: torch.Tensor,
-        vh: torch.Tensor,
-        kept: list[int],
+        kept_weight: torch.Tensor,
         original: torch.Tensor,
         module: nn.Linear,
         train_captured: dict[str, torch.Tensor],
@@ -399,8 +402,8 @@ class LowRankDenoise(Technique):
             self.report.append(record)
             return
 
-        rel_train = _rel_tail(x_train, u, s, vh, kept, weight)
-        rel_hold = _rel_tail(x_hold, u, s, vh, kept, weight)
+        rel_train = _rel_tail(x_train, weight, kept_weight)
+        rel_hold = _rel_tail(x_hold, weight, kept_weight)
         ratio = rel_train / (rel_hold + 1e-12)
         record["rel_tail_train"] = round(rel_train, 6)
         record["rel_tail_hold"] = round(rel_hold, 6)
@@ -408,7 +411,7 @@ class LowRankDenoise(Technique):
         cut = decide_cut(rel_train, rel_hold, self.overfit_ratio_min, self.max_heldout_rel_change)
         record["decision"] = "cut" if cut else "kept-general"
         if cut:
-            module.weight.copy_(((u[:, kept] * s[kept]) @ vh[kept, :]).to(original.dtype))
+            module.weight.copy_(kept_weight.to(original.dtype))
         self.report.append(record)
 
     def _summarize(self) -> dict[str, Any]:

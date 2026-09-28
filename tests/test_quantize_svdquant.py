@@ -83,9 +83,11 @@ def test_svdquant_decomposition_matches_gptq_residual():
 
 def test_svdquant_rank0_equals_gptq():
     w, x, gs = _mild_outliers(seed=1)
+    # gptq_group may alias-mutate an fp32 input: compare against the unmutated weight.
+    w0 = w.clone()
     U, V, codes, scales = svdquant_group(w, x, 4, gs, rank=0)
     assert U.shape[1] == 0
-    ref_codes, ref_scales = gptq_group(w, x, 4, gs)
+    ref_codes, ref_scales = gptq_group(w0, x, 4, gs)
     assert torch.equal(codes, ref_codes)
     assert torch.allclose(scales, ref_scales, atol=1e-6)
 

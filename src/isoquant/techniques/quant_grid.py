@@ -6,7 +6,9 @@ size metric sees the real substrate, not an int8 stand-in.
 
 from __future__ import annotations
 
+import hashlib
 import math
+from collections import OrderedDict
 from typing import Any
 
 import torch
@@ -95,12 +97,7 @@ def set_submodule(root: nn.Module, dotted: str, value: nn.Module) -> None:
         setattr(parent, last, value)
 
 
-def capture_linear_inputs(model: nn.Module, example_inputs: dict[str, Any]) -> dict[str, torch.Tensor]:
-    """Run one forward pass and record the input tensor each ``nn.Linear`` receives.
-
-    Used to feed a calibration batch into activation-aware techniques (GPTQ, the
-    activation-aware rank selection) without wiring hooks at the call site.
-    """
+def _capture_forward(model: nn.Module, example_inputs: dict[str, Any]) -> dict[str, torch.Tensor]:
     captured: dict[str, torch.Tensor] = {}
     linears = [(name, m) for name, m in model.named_modules() if name and isinstance(m, nn.Linear)]
     handles = []
@@ -126,6 +123,71 @@ def capture_linear_inputs(model: nn.Module, example_inputs: dict[str, Any]) -> d
         for handle in handles:
             handle.remove()
     return captured
+
+
+# LRU of captures keyed by the *content* of the model's original linear weights +
+# the example batch. Every technique that needs calibration re-runs the same
+# forward over the same original weights (each candidate gets a fresh build of
+# the same model), so one capture serves all of them. The cache holds the
+# canonical dict; callers get a shallow copy they can drop per layer.
+_CAPTURE_CACHE: "OrderedDict[str, dict[str, torch.Tensor]]" = OrderedDict()
+CAPTURE_CACHE_MAX = 1
+
+
+def _tensor_bytes(t: torch.Tensor) -> bytes:
+    """Three 32-byte windows (start/middle/end) as a cheap content fingerprint."""
+    t = t.detach().reshape(-1)
+    n = t.numel()
+    out = t[: min(n, 32)].contiguous().view(torch.int8).cpu().numpy().tobytes()
+    if n > 32:
+        mid = n // 2
+        out += t[mid : mid + 32].contiguous().view(torch.int8).cpu().numpy().tobytes()
+        out += t[-32:].contiguous().view(torch.int8).cpu().numpy().tobytes()
+    return out
+
+
+def _capture_fingerprint(model: nn.Module, example_inputs: dict[str, Any]) -> str:
+    h = hashlib.sha1()
+    for name, m in model.named_modules():
+        if not name or not isinstance(m, nn.Linear):
+            continue
+        w = m.weight
+        h.update(f"{name}|{tuple(w.shape)}|{w.dtype}\x00".encode())
+        h.update(_tensor_bytes(w))
+    for key in sorted(example_inputs):
+        v = example_inputs[key]
+        if torch.is_tensor(v):
+            h.update(f"ex:{key}|{tuple(v.shape)}|{v.dtype}\x00".encode())
+            h.update(_tensor_bytes(v))
+    return h.hexdigest()
+
+
+def capture_linear_inputs(model: nn.Module, example_inputs: dict[str, Any], use_cache: bool = True) -> dict[str, torch.Tensor]:
+    """Run one forward pass and record the input tensor each ``nn.Linear`` receives.
+
+    Used to feed a calibration batch into activation-aware techniques (GPTQ, the
+    activation-aware rank selection) without wiring hooks at the call site.
+
+    Cached by content: identical original weights + identical example batch =>
+    cache hit, no forward. Returns a shallow copy so per-layer drops by the
+    caller cannot corrupt the shared entry.
+    """
+    if not use_cache:
+        return _capture_forward(model, example_inputs)
+    key = _capture_fingerprint(model, example_inputs)
+    cached = _CAPTURE_CACHE.get(key)
+    if cached is not None:
+        _CAPTURE_CACHE.move_to_end(key)
+        return dict(cached)
+    out = _capture_forward(model, example_inputs)
+    _CAPTURE_CACHE[key] = out
+    while len(_CAPTURE_CACHE) > CAPTURE_CACHE_MAX:
+        _CAPTURE_CACHE.popitem(last=False)
+    return dict(out)
+
+
+def clear_capture_cache() -> None:
+    _CAPTURE_CACHE.clear()
 
 
 def transform_budget_check(model: nn.Module, safety_gb: float = 0.5, peak_factor: float = 1.5) -> str:

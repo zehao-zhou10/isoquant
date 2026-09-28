@@ -15,6 +15,7 @@ from isoquant.techniques.quant_grid import (
     set_submodule,
 )
 from isoquant.techniques.quantize_gptq import gptq_group
+from isoquant.techniques.trunc_svd import randomized_svd
 from isoquant.types import EvalContext
 
 
@@ -26,6 +27,7 @@ def svdquant_group(
     rank: int = 16,
     damp_frac: float = 0.01,
     hadamard_block: int = 0,
+    candidates: int = 32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """SVDQuant split of a layer into a full-precision low-rank branch + an int residual.
 
@@ -35,6 +37,13 @@ def svdquant_group(
     absorbs the directions that dominate output error — including the outliers that would
     otherwise inflate a per-group scale and blunt the whole grid — so the residual has no
     outliers and quantizes on a fine grid.
+
+    The rank decision is made on a *candidate set*: the top-``candidates`` directions by
+    plain energy ``s_k^2`` (a seeded truncated SVD, not a full one), then re-ranked by the
+    activation-weighted energy computed only on those candidates — ``v_k^T C_x v_k`` costs
+    ``candidates * in^2`` instead of a full ``in^3``. A direction that is far outside the
+    candidate set by plain energy cannot reach the top-``rank`` by weighted energy (its
+    weight factor is bounded), so the selection is the top-``rank`` of the candidate set.
 
     With ``hadamard_block`` the weight and calibration activation are block-Hadamard-rotated
     first (QuaRot-style incoherence), so the SVD and the residual grid operate on spread-out
@@ -49,9 +58,9 @@ def svdquant_group(
     if hadamard_block:
         w = block_hadamard(w, hadamard_block)
         x = block_hadamard(x, hadamard_block)
-    u, s, vh = torch.linalg.svd(w, full_matrices=False)
-    rank = min(rank, int(s.numel()))
     if rank > 0:
+        u, s, vh = randomized_svd(w, max(int(candidates), rank), seed=0)
+        rank = min(rank, int(s.numel()))
         c_x = (x.t() @ x) / max(int(x.shape[0]), 1)
         energies = weighted_singular_energies(s, vh, c_x)
         kept = torch.argsort(energies, descending=True)[:rank].tolist()
@@ -59,8 +68,8 @@ def svdquant_group(
         V = vh[kept, :]
         residual = w - (U @ V)
     else:
-        U = u[:, :0]
-        V = vh[:0, :]
+        U = w.new_zeros((w.shape[0], 0))
+        V = w.new_zeros((0, w.shape[1]))
         residual = w
     codes, scales = gptq_group(residual, x, bits, group_size, damp_frac)
     return U, V, codes, scales
@@ -74,10 +83,11 @@ def svdquant_group_linear(
     rank: int = 16,
     damp_frac: float = 0.01,
     hadamard_block: int = 0,
+    candidates: int = 32,
 ) -> LowRankQuantLinear:
     """Quantize ``linear`` as a low-rank branch + per-group GPTQ residual."""
     block = fitting_hadamard_block(linear.in_features, hadamard_block)
-    U, V, codes, scales = svdquant_group(linear.weight, x, bits, group_size, rank, damp_frac, block)
+    U, V, codes, scales = svdquant_group(linear.weight, x, bits, group_size, rank, damp_frac, block, candidates)
     module = LowRankQuantLinear(
         linear.in_features,
         linear.out_features,
@@ -121,6 +131,7 @@ class QuantizeSVDQuant(Technique):
         protect_output_gate: bool = False,
         protect_recurrent: bool = True,
         hadamard_block: int = 0,
+        candidates: int = 32,
     ) -> None:
         super().__init__(
             bits=bits,
@@ -130,6 +141,7 @@ class QuantizeSVDQuant(Technique):
             protect_output_gate=protect_output_gate,
             protect_recurrent=protect_recurrent,
             hadamard_block=hadamard_block,
+            candidates=candidates,
         )
         if bits not in (4, 8):
             raise ValueError("bits must be 4 or 8")
@@ -144,6 +156,7 @@ class QuantizeSVDQuant(Technique):
         self.protect_output_gate = protect_output_gate
         self.protect_recurrent = protect_recurrent
         self.hadamard_block = hadamard_block
+        self.candidates = candidates
 
     def apply(self, model: nn.Module, ctx: EvalContext) -> nn.Module:
         model = model.eval()
@@ -166,7 +179,8 @@ class QuantizeSVDQuant(Technique):
                 model,
                 name,
                 svdquant_group_linear(
-                    module, x, bits, self.group_size, self.rank, self.damp_frac, self.hadamard_block
+                    module, x, bits, self.group_size, self.rank, self.damp_frac, self.hadamard_block, self.candidates
                 ),
             )
+            captured.pop(name, None)  # drop this layer's calibration input
         return model

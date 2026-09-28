@@ -59,6 +59,7 @@ def spinquant_fit(
     lr: float = 0.01,
     damp_frac: float = 0.01,
     seed: int = 0,
+    safeguard_rows: int | None = 64,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """SpinQuant-style learned rotation + GPTQ (SpinQuant, ICML'24; QuaRot, ICLR'25).
 
@@ -102,13 +103,17 @@ def spinquant_fit(
     with torch.no_grad():
         codes, scales = gptq_group(_apply_rot_t(w, R, block), _apply_rot(x, R, block), bits, group_size, damp_frac)
     group_of = torch.arange(in_) // group_size
-    out_true = x @ w.t()
+    # Safeguard on a subsample of the calibration rows: the go/no-go is a mean
+    # output error, robust to subsampling, and the (B x out) matmuls then cost
+    # safeguard_rows/B of the full batch.
+    xs = x if (safeguard_rows is None or x.shape[0] <= safeguard_rows) else x[:safeguard_rows]
     with torch.no_grad():
+        out_true = xs @ w.t()
         M = (codes.float() * scales[:, group_of])
-        err_learn = float(((out_true - _apply_rot(x, R, block) @ M.t()) ** 2).mean())
-        c0, s0 = gptq_group(w, x, bits, group_size, damp_frac)
+        err_learn = float(((out_true - _apply_rot(xs, R, block) @ M.t()) ** 2).mean())
+        c0, s0 = gptq_group(w, xs, bits, group_size, damp_frac)
         M0 = c0.float() * s0[:, group_of]
-        err_base = float(((out_true - x @ M0.t()) ** 2).mean())
+        err_base = float(((out_true - xs @ M0.t()) ** 2).mean())
     if err_learn <= err_base:
         return R.detach(), codes, scales
     # safeguard: rotation didn't help -> fall back to plain GPTQ (R = identity), so SpinQuant is never worse than GPTQ
@@ -127,16 +132,19 @@ def spinquant_group_linear(
     lr: float = 0.01,
     damp_frac: float = 0.01,
     seed: int = 0,
+    safeguard_rows: int | None = 64,
 ) -> "SpinQuantLinear":
     in_ = linear.in_features
     use_block = block if (block >= 2 and in_ % block == 0) else 0
     if use_block == 0:
-        # in_features not divisible by block: fall back to a plain GPTQ layer (R = I)
+        # in_features not divisible by block (or int8-protected layer): plain GPTQ (R = I)
         codes, scales = gptq_group(linear.weight, x, bits, group_size, damp_frac, 0)
         module = SpinQuantLinear(linear.in_features, linear.out_features, bits, group_size, 0, bias=linear.bias is not None)
         module._load_plain(codes, scales, linear.bias)
         return module
-    R, codes, scales = spinquant_fit(linear.weight, x, bits, group_size, use_block, iters, inner, lr, damp_frac, seed)
+    R, codes, scales = spinquant_fit(
+        linear.weight, x, bits, group_size, use_block, iters, inner, lr, damp_frac, seed, safeguard_rows
+    )
     module = SpinQuantLinear(linear.in_features, linear.out_features, bits, group_size, use_block, bias=linear.bias is not None)
     module._load(R, codes, scales, linear.bias)
     return module
@@ -245,13 +253,14 @@ class QuantizeSpinQuant(Technique):
         lr: float = 0.01,
         damp_frac: float = 0.01,
         seed: int = 0,
+        safeguard_rows: int | None = 64,
         protect_output_gate: bool = False,
         protect_recurrent: bool = True,
     ) -> None:
         super().__init__(
             bits=bits, group_size=group_size, block=block, iters=iters, inner=inner, lr=lr,
-            damp_frac=damp_frac, seed=seed, protect_output_gate=protect_output_gate,
-            protect_recurrent=protect_recurrent,
+            damp_frac=damp_frac, seed=seed, safeguard_rows=safeguard_rows,
+            protect_output_gate=protect_output_gate, protect_recurrent=protect_recurrent,
         )
         if bits not in (4, 8):
             raise ValueError("bits must be 4 or 8")
@@ -265,6 +274,7 @@ class QuantizeSpinQuant(Technique):
         self.lr = lr
         self.damp_frac = damp_frac
         self.seed = seed
+        self.safeguard_rows = safeguard_rows
         self.protect_output_gate = protect_output_gate
         self.protect_recurrent = protect_recurrent
 
@@ -284,5 +294,15 @@ class QuantizeSpinQuant(Technique):
             if x is None:
                 raise RuntimeError(f"quantize_spinquant: no calibration input captured for {name}")
             bits = max(self.bits, bits_for(name, self.protect_output_gate, self.protect_recurrent))
-            set_submodule(model, name, spinquant_group_linear(module, x, bits, self.group_size, self.block, self.iters, self.inner, self.lr, self.damp_frac, self.seed))
+            # int8-protected layers get plain GPTQ: the rotation fit and the safeguard
+            # are skipped (the int8 grid is 8x finer; outlier spreading buys little there).
+            use_block = 0 if bits == 8 else self.block
+            set_submodule(
+                model,
+                name,
+                spinquant_group_linear(
+                    module, x, bits, self.group_size, use_block, self.iters, self.inner, self.lr, self.damp_frac, self.seed, self.safeguard_rows
+                ),
+            )
+            captured.pop(name, None)  # drop this layer's calibration input
         return model

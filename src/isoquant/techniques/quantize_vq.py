@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
+from isoquant.techniques.kmeans import kmeans
 from isoquant.techniques.protect_gates import bits_for
 from isoquant.techniques.quant_grid import (
     VQLinear,
@@ -48,27 +49,7 @@ def vq_codebook(
     out, in_ = w.shape
     nsub = in_ // sub_size
     sub = w.reshape(out, nsub, sub_size).reshape(-1, sub_size)
-    n = sub.shape[0]
-    dev = sub.device
-    generator = torch.Generator().manual_seed(seed)
-    n_init = min(codebook_size, n)
-    codebook = sub[torch.randperm(n, generator=generator)][:n_init].clone()
-    for _ in range(max(1, iters)):
-        counts = torch.zeros(codebook.shape[0], dtype=torch.long, device=dev)
-        sums = torch.zeros_like(codebook)
-        for s in range(0, n, chunk_size):
-            c = sub[s : s + chunk_size]
-            dist = (c**2).sum(-1)[:, None] - 2.0 * (c @ codebook.t()) + (codebook**2).sum(-1)[None, :]
-            a = dist.argmin(1)
-            counts += torch.bincount(a, minlength=codebook.shape[0])
-            sums.scatter_add_(0, a[:, None].expand(-1, sub_size), c)
-        active = counts > 0
-        codebook[active] = sums[active] / counts[active, None]
-    codes = torch.empty(n, dtype=torch.uint8, device=dev)
-    for s in range(0, n, chunk_size):
-        c = sub[s : s + chunk_size]
-        dist = (c**2).sum(-1)[:, None] - 2.0 * (c @ codebook.t()) + (codebook**2).sum(-1)[None, :]
-        codes[s : s + c.shape[0]] = dist.argmin(1).to(torch.uint8)
+    codes, codebook = kmeans(sub, codebook_size, iters=iters, seed=seed, chunk_size=chunk_size)
     return codes.reshape(out, nsub), codebook
 
 

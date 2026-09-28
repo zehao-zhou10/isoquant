@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
+from isoquant.techniques.kmeans import kmeans
 from isoquant.techniques.protect_gates import bits_for
 from isoquant.techniques.quant_grid import block_hadamard, fitting_hadamard_block, set_submodule, transform_budget_check
 from isoquant.types import EvalContext
@@ -19,29 +20,8 @@ def _kmeans(
     seed: int = 0,
     chunk_size: int = 65536,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Plain k-means. Returns ``(codes, codebook)``: codes uint8 ``(N,)``, codebook float32 ``(k, d)``."""
-    n, d = data.shape
-    dev = data.device
-    g = torch.Generator().manual_seed(seed)  # CPU generator: build indices on CPU, move to dev
-    k = min(k, n)
-    perm = torch.randperm(n, generator=g).to(dev)
-    codebook = data[perm][:k].clone().float()
-    codes = torch.empty(n, dtype=torch.uint8, device=dev)
-    for _ in range(max(1, iters)):
-        for s in range(0, n, chunk_size):
-            c = data[s : s + chunk_size]
-            dist = (c**2).sum(-1)[:, None] - 2.0 * (c @ codebook.t()) + (codebook**2).sum(-1)[None, :]
-            codes[s : s + c.shape[0]] = dist.argmin(1).to(torch.uint8)
-        counts = torch.bincount(codes.long(), minlength=k).float()
-        sums = torch.zeros_like(codebook)
-        sums.scatter_add_(0, codes[:, None].long().expand(-1, d), data)
-        live = counts > 0
-        codebook[live] = sums[live] / counts[live, None]
-        dead = ~live
-        if dead.any():
-            idx = torch.randint(0, n, (int(dead.sum()),), generator=g).to(dev)
-            codebook[dead] = data[idx]
-    return codes, codebook
+    """Plain k-means (shared core). Returns ``(codes uint8 (N,), codebook float32 (k, d))``."""
+    return kmeans(data, k, iters=iters, seed=seed, chunk_size=chunk_size)
 
 
 def aqlm_fit(
@@ -109,18 +89,23 @@ def aqlm_refine(
     codebooks = codebooks.clone().float()
     codes = codes.long()
     n = codebooks.shape[0]
+    b = x.shape[0]
+    # Band the output-error matmul so peak memory is ~(B x band) + (band x in_)
+    # instead of (B x out) + (out x in) — identical math, row-banded.
+    band = max(1, (1 << 20) // max(1, b))
     for _ in range(max(0, iters)):
-        # W_q (out, in) in the rotated basis, differentiable in the codebooks.
-        wq = _aqlm_dequant(codes, codebooks).reshape(out, in_)
-        err_out = x @ (w - wq).t()  # (B, out)
-        grad_wq = -(err_out.t() @ x)  # (out, in)
-        grad_wq = grad_wq.reshape(out, nsub, d)
         g = torch.zeros_like(codebooks)  # (K, C, d)
-        flat = codes.reshape(-1, n)  # (out*nsub, K)
-        gq = grad_wq.reshape(-1, d)  # (out*nsub, d)
+        for r0 in range(0, out, band):
+            r1 = min(r0 + band, out)
+            # W_q rows in the rotated basis, differentiable in the codebooks.
+            wq_band = _aqlm_dequant(codes[r0:r1], codebooks).reshape(r1 - r0, in_)
+            err_band = x @ (w[r0:r1] - wq_band).t()  # (B, band)
+            gq = -(err_band.t() @ x).reshape(-1, d)  # (band*nsub, d)
+            flat = codes[r0:r1].reshape(-1, n)  # (band*nsub, K)
+            for k in range(n):
+                g[k].scatter_add_(0, flat[:, k][:, None].expand(-1, d), gq)
         for k in range(n):
-            g[k].scatter_add_(0, flat[:, k][:, None].expand(-1, d), gq)
-            cnt = torch.bincount(flat[:, k], minlength=codebooks.shape[1]).to(codebooks.dtype)
+            cnt = torch.bincount(codes[..., k].reshape(-1), minlength=codebooks.shape[1]).to(codebooks.dtype)
             g[k] = g[k] / (cnt.view(-1, 1) + 1e-8)  # mean gradient per codeword (stable step)
         codebooks = codebooks - lr * g
     return codes, codebooks
@@ -319,4 +304,5 @@ class QuantizeAQLM(Technique):
                     self.hadamard_block,
                 ),
             )
+            captured.pop(name, None)  # drop this layer's calibration input
         return model

@@ -120,4 +120,5 @@ class QuantizeAWQPlus(Technique):
                 raise RuntimeError(f"quantize_awq2: no calibration input captured for {name}")
             bits = max(self.bits, bits_for(name, self.protect_output_gate, self.protect_recurrent))
             set_submodule(model, name, awq2_group_linear(module, x, bits, self.group_size, self.alpha, self.damp_frac))
+            captured.pop(name, None)  # drop this layer's calibration input
         return model

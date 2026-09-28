@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
@@ -28,12 +29,10 @@ def group_scales(weight: torch.Tensor, bits: int, group_size: int) -> torch.Tens
     qmax = _qmax(bits)
     out, in_ = weight.shape
     ngroups = (in_ + group_size - 1) // group_size
-    scales = torch.empty(out, ngroups, dtype=weight.dtype, device=weight.device)
-    for ng in range(ngroups):
-        sl = ng * group_size
-        el = min((ng + 1) * group_size, in_)
-        scales[:, ng] = (weight[:, sl:el].abs().amax(dim=1) / qmax).clamp_min(1e-8)
-    return scales
+    # Zero-pad the last (possibly partial) group: absmax is unaffected by zeros.
+    pad = ngroups * group_size - in_
+    w = F.pad(weight, (0, pad)) if pad else weight
+    return (w.view(out, ngroups, group_size).abs().amax(dim=2) / qmax).clamp_min(1e-8)
 
 
 def gptq_group(
@@ -43,6 +42,7 @@ def gptq_group(
     group_size: int = 128,
     damp_frac: float = 0.01,
     hadamard_block: int = 0,
+    block_size: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GPTQ-style error-compensated quantization with per-group scales.
 
@@ -77,14 +77,30 @@ def gptq_group(
     damp = damp_frac * float(torch.diag(h).mean())
     hinv = torch.linalg.inv(h + damp * torch.eye(in_, dtype=h.dtype, device=h.device))
     codes = torch.empty(out, in_, dtype=torch.int8, device=weight.device)
-    for j in range(in_):
-        col = w[:, j]
-        sc = scales[:, group_of[j]]
-        code = torch.clamp(torch.round(col / sc), -qmax, qmax).to(torch.int8)
-        codes[:, j] = code
-        if j + 1 < in_:
+    # Block form of the sequential GPTQ update (AutoGPTQ-style): columns are
+    # quantized in blocks of ``block_size``; inside a block the per-column updates
+    # touch only the block, and the block's total error is distributed to every
+    # later column with ONE matmul (E @ Hinv[block, :]). The state of w at each
+    # block boundary is exactly the sequential state, so the result is the
+    # sequential GPTQ result — with in//block_size GEMMs instead of ``in``
+    # Python-iteration rank-1 updates.
+    g = max(1, min(int(block_size), in_))
+    for j0 in range(0, in_, g):
+        j1 = min(j0 + g, in_)
+        has_tail = j1 < in_
+        err_block = torch.empty(out, j1 - j0, dtype=torch.float32, device=w.device) if has_tail else None
+        for j in range(j0, j1):
+            col = w[:, j]
+            sc = scales[:, group_of[j]]
+            code = torch.clamp(torch.round(col / sc), -qmax, qmax).to(torch.int8)
+            codes[:, j] = code
             err = (col - code.float() * sc) / hinv[j, j]
-            w[:, j + 1 :] -= err.view(-1, 1) * hinv[j, j + 1 :]
+            if has_tail:
+                err_block[:, j - j0] = err
+            if j + 1 < j1:
+                w[:, j + 1 : j1] -= err.view(-1, 1) * hinv[j, j + 1 : j1]
+        if has_tail:
+            w[:, j1:] -= err_block @ hinv[j0:j1, j1:]
     return codes, scales
 
 
@@ -95,10 +111,11 @@ def gptq_group_linear(
     group_size: int = 128,
     damp_frac: float = 0.01,
     hadamard_block: int = 0,
+    gptq_block: int = 128,
 ) -> GroupIntLinear:
     """Quantize ``linear`` with per-group GPTQ into a ``GroupIntLinear`` substrate."""
     block = fitting_hadamard_block(linear.in_features, hadamard_block)
-    codes, scales = gptq_group(linear.weight, x, bits, group_size, damp_frac, block)
+    codes, scales = gptq_group(linear.weight, x, bits, group_size, damp_frac, block, gptq_block)
     module = GroupIntLinear(
         linear.in_features,
         linear.out_features,
@@ -148,6 +165,7 @@ class QuantizeGPTQ(Technique):
         protect_output_gate: bool = False,
         protect_recurrent: bool = True,
         hadamard_block: int = 0,
+        gptq_block: int = 128,
     ) -> None:
         super().__init__(
             bits=bits,
@@ -156,6 +174,7 @@ class QuantizeGPTQ(Technique):
             protect_output_gate=protect_output_gate,
             protect_recurrent=protect_recurrent,
             hadamard_block=hadamard_block,
+            gptq_block=gptq_block,
         )
         if bits not in (4, 8):
             raise ValueError("bits must be 4 or 8")
@@ -167,6 +186,7 @@ class QuantizeGPTQ(Technique):
         self.protect_output_gate = protect_output_gate
         self.protect_recurrent = protect_recurrent
         self.hadamard_block = hadamard_block
+        self.gptq_block = gptq_block
 
     def apply(self, model: nn.Module, ctx: EvalContext) -> nn.Module:
         model = model.eval()
@@ -187,6 +207,7 @@ class QuantizeGPTQ(Technique):
             set_submodule(
                 model,
                 name,
-                gptq_group_linear(module, x, bits, self.group_size, self.damp_frac, self.hadamard_block),
+                gptq_group_linear(module, x, bits, self.group_size, self.damp_frac, self.hadamard_block, self.gptq_block),
             )
+            captured.pop(name, None)  # drop this layer's calibration input; only the unquantized rest is still needed
         return model

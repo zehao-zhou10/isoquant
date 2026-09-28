@@ -6,6 +6,7 @@ import torch.nn as nn
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
 from isoquant.techniques.quant_grid import set_submodule
+from isoquant.techniques.trunc_svd import randomized_svd
 from isoquant.types import EvalContext
 
 
@@ -48,7 +49,7 @@ def _quantize_linear(linear: nn.Linear, rank: int) -> LowRankLinear:
     weight = linear.weight.detach().float()
     out_features, in_features = weight.shape
     rank = max(1, min(rank, in_features, out_features))
-    u, s, vh = torch.linalg.svd(weight, full_matrices=False)
+    u, s, vh = randomized_svd(weight, rank, seed=0)
     factor_a = u[:, :rank] * s[:rank]
     factor_b = vh[:rank, :]
     residual = weight - factor_a @ factor_b

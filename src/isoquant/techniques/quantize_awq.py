@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from isoquant.registry import register
 from isoquant.techniques.base import Technique
@@ -48,11 +49,10 @@ def awq_group(
     scaled = weight.detach().float() * channel_scale.view(1, -1)
     out, in_ = scaled.shape
     ngroups = (in_ + group_size - 1) // group_size
-    scale = torch.empty(out, ngroups, dtype=scaled.dtype, device=scaled.device)
-    for ng in range(ngroups):
-        sl = ng * group_size
-        el = min((ng + 1) * group_size, in_)
-        scale[:, ng] = (scaled[:, sl:el].abs().amax(dim=1) / qmax).clamp_min(1e-8)
+    # Zero-pad the last (possibly partial) group: absmax is unaffected by zeros.
+    pad = ngroups * group_size - in_
+    s = F.pad(scaled, (0, pad)) if pad else scaled
+    scale = (s.view(out, ngroups, group_size).abs().amax(dim=2) / qmax).clamp_min(1e-8)
     group_of = torch.arange(in_, device=scaled.device) // group_size
     codes = torch.clamp(torch.round(scaled / scale[:, group_of]), -qmax, qmax).to(torch.int8)
     return codes, scale, channel_scale
@@ -136,4 +136,5 @@ class QuantizeAWQ(Technique):
                 raise RuntimeError(f"quantize_awq: no calibration input captured for {name}")
             bits = max(self.bits, bits_for(name, self.protect_output_gate, self.protect_recurrent))
             set_submodule(model, name, awq_group_linear(module, x, bits, self.group_size, self.alpha))
+            captured.pop(name, None)  # drop this layer's calibration input
         return model
