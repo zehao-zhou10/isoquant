@@ -362,7 +362,8 @@ def _fmt(x: float | None, nd: int = 4) -> str:
 
 
 def _save_results(out: Path, model: str, meta: dict, rows: list) -> None:
-    """Persist the run to <out>.json (data) and <out>.md (readable table)."""
+    """Persist the run to <out>.json (data) and <out>.md (readable table), best-to-worst by ppl."""
+    rows = sorted(rows, key=lambda r: r["ppl"])  # ascending ppl = best quality first
     json_path = out.with_suffix(".json")
     md_path = out.with_suffix(".md")
     json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -371,7 +372,8 @@ def _save_results(out: Path, model: str, meta: dict, rows: list) -> None:
     lines.append(
         f"ppl: `{meta['ppl_corpus']}` ({meta['ppl_chars']:,} chars, block {meta['ppl_block']}) · "
         f"MMLU: {meta['mmlu_questions']} q · device `{meta['device']}` · "
-        f"protect_recurrent={meta['protect_recurrent']} protect_output_gate={meta['protect_output_gate']}\n"
+        f"protect_recurrent={meta['protect_recurrent']} protect_output_gate={meta['protect_output_gate']} · "
+        f"rows sorted best→worst by ppl\n"
     )
     lines.append("| Candidate | Technique | Size (MB) | ppl | MMLU | MMLU acc |")
     lines.append("|---|---|---:|---:|---:|---:|")
