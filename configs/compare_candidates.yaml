@@ -1,0 +1,37 @@
+name: qwen38-candidate-compare
+seed: 42
+output_dir: results
+accuracy_floor: 0.95   # a candidate must retain >= this fraction of the reference's accuracy
+
+# Reference: the locked model serving your agent loop. Measured ONCE, never evicted.
+reference:
+  base_url: http://127.0.0.1:8080
+  model: "Qwen 3.8 27B"
+
+# Quality + latency settings shared by the reference and every candidate.
+task:
+  max_tokens: 64
+  runs: 2
+  warmup: 1
+  mcqa: true
+  # mcqa_n: 44         # cap for quick runs; omit to use the full 684-question MMLU sample
+  mcqa_max_tokens: 16
+  mcqa_temperature: 0.0
+  # transform_source: /path/to/BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf
+
+# Each candidate is served here, one at a time, then torn down.
+benchmark:
+  binary: /path/to/llama-runtime/bin/llama-server.exe
+  port: 8081
+  ctx_size: 4096
+  gpu_layers: 0        # CPU-first: the reference already owns the GPU; avoids evicting it
+  cache_type: q4_0
+  ready_timeout: 300
+  # extra_args: []     # e.g. ["--flash-attn", "on"] if the candidate is GPU-served
+
+# Candidate GGUFs (produced by your transform). A path, or {gguf, label}.
+candidates:
+  - gguf: /path/to/llama-runtime/models/Qwen3.5-4B-Q4_K_M.gguf
+    label: example-4b
+  # - gguf: /path/to/my-method-1.gguf
+  #   label: my-method-1

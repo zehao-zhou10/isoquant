@@ -1,0 +1,21 @@
+name: qwen38-variant-frontier
+seed: 42
+output_dir: results
+accuracy_floor: 0.95   # a candidate must retain >= this fraction of the reference's accuracy
+
+task:
+  name: llama_server
+  base_url: http://127.0.0.1:8080
+  transform_source: /path/to/llama-runtime/models/BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf
+  reference_model: "Qwen 3.8 27B"
+  max_tokens: 64
+  runs: 2
+  warmup: 1
+
+techniques:
+  - name: llama_model
+    model: "Qwen 3.8 27B"
+    role: reference
+  # - name: llama_model
+  #   model: Qwen3.8-27B-my-method
+  #   role: candidate
